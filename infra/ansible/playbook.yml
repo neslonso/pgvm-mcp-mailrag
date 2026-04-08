@@ -1,0 +1,24 @@
+---
+- name: Configure mailrag VM
+  hosts: mailrag
+  vars_files:
+    - vault.yml
+  pre_tasks:
+    - name: Wait for SSH to become available
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    - name: Validate vault variables
+      ansible.builtin.assert:
+        that:
+          - vault_openai_api_key is defined and vault_openai_api_key | length > 0
+          - vault_mcp_api_key is defined and vault_mcp_api_key | length > 0
+          - vault_github_deploy_key is defined and vault_github_deploy_key | length > 0
+          - vault_imap_accounts is defined and vault_imap_accounts | length > 0
+          - vault_oauth_users is defined and vault_oauth_users | length > 0
+        fail_msg: "Missing or empty vault variables. Check vault.yml is correctly encrypted and all secrets are set."
+  roles:
+    - base
+    - docker
+    - nginx
+    - deploy

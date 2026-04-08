@@ -1,0 +1,41 @@
+# Cloud-init network config for OVH IP Failover (/32) on Proxmox.
+#
+# WHY: Proxmox's built-in cloud-init ip_config cannot add on-link routes.
+# With a /32 address, the gateway is outside the subnet, so an explicit
+# on-link route is required before the default route can use it.
+#
+# HOW TO USE:
+# 1. Copy this file to mailrag-network-config.yaml and fill in your values.
+# 2. Upload ONCE to the Proxmox node via its web shell (Node → Shell):
+#
+#    cat > /var/lib/vz/snippets/mailrag-network-config.yaml << 'EOF'
+#    <paste contents of your filled-in file>
+#    EOF
+#
+# 3. Set in terraform.tfvars:
+#    network_config_file_id = "local:snippets/mailrag-network-config.yaml"
+#
+# 4. Terraform references the snippet via network_data_file_id in cloud-init.
+#    The snippet persists on Proxmox across VM recreations.
+#
+# INTERFACE MATCHING: Uses MAC address instead of interface name (eth0/ens18)
+# because the name depends on the kernel/driver and may change between rebuilds.
+
+network:
+  version: 2
+  ethernets:
+    mainif:
+      match:
+        macaddress: "02:00:00:xx:xx:xx"    # Virtual MAC from OVH panel
+      addresses:
+        - 1.2.3.4/32                        # OVH failover IP
+      nameservers:
+        addresses:
+          - 1.1.1.1
+          - 8.8.8.8
+      routes:
+        - to: 128.128.128.254/32            # On-link route to gateway
+          via: 0.0.0.0
+          scope: link
+        - to: 0.0.0.0/0                     # Default route via gateway
+          via: 128.128.128.254

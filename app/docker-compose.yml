@@ -1,0 +1,53 @@
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.17.1
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+  indexer:
+    build:
+      context: .
+      dockerfile: indexer/Dockerfile
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    env_file: .env
+    volumes:
+      - indexer_state:/app/state
+      - ./accounts.json:/app/accounts.json:ro
+    restart: unless-stopped
+
+  mcp_server:
+    build:
+      context: .
+      dockerfile: mcp_server/Dockerfile
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    env_file: .env
+    volumes:
+      - ./accounts.json:/app/accounts.json:ro
+      - ./oauth_users.json:/app/oauth_users.json:ro
+    ports:
+      - "127.0.0.1:8765:8765"
+    restart: unless-stopped
+
+  dozzle:
+    image: amir20/dozzle:latest
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:
+  indexer_state:

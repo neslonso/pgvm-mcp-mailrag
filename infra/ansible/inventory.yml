@@ -1,0 +1,6 @@
+all:
+  hosts:
+    mailrag:
+      # ansible_host is injected by ./zz-tools/ansible-playbook wrapper
+      # via: ./zz-tools/tf output -raw vm_ip
+      ansible_user: debian

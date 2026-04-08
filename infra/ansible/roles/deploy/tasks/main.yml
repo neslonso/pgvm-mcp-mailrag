@@ -1,0 +1,141 @@
+---
+- name: Create .ssh directory
+  ansible.builtin.file:
+    path: "/home/{{ ansible_user }}/.ssh"
+    state: directory
+    owner: "{{ ansible_user }}"
+    mode: "0700"
+
+- name: Install GitHub deploy key
+  ansible.builtin.copy:
+    dest: "/home/{{ ansible_user }}/.ssh/github-deploy"
+    content: "{{ vault_github_deploy_key }}"
+    owner: "{{ ansible_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Configure SSH for GitHub
+  ansible.builtin.blockinfile:
+    path: "/home/{{ ansible_user }}/.ssh/config"
+    create: true
+    owner: "{{ ansible_user }}"
+    mode: "0600"
+    marker: "# {mark} ANSIBLE MANAGED — github deploy key"
+    block: |
+      Host github.com
+        IdentityFile ~/.ssh/github-deploy
+        StrictHostKeyChecking accept-new
+
+- name: Create app directory
+  ansible.builtin.file:
+    path: /opt/imap-rag
+    state: directory
+    owner: "{{ ansible_user }}"
+    mode: "0755"
+
+- name: Clone repository
+  ansible.builtin.git:
+    repo: "{{ app_repo_url }}"
+    dest: /opt/imap-rag
+    version: main
+    accept_newhostkey: true
+    force: true
+  become_user: "{{ ansible_user }}"
+
+- name: Render .env from Ansible variables
+  ansible.builtin.template:
+    src: env.j2
+    dest: /opt/imap-rag/app/.env
+    mode: "0600"
+    owner: "{{ ansible_user }}"
+
+- name: Render accounts.json from vault
+  ansible.builtin.template:
+    src: accounts.json.j2
+    dest: /opt/imap-rag/app/accounts.json
+    mode: "0600"
+    owner: "{{ ansible_user }}"
+
+- name: Render oauth_users.json from vault
+  ansible.builtin.template:
+    src: oauth_users.json.j2
+    dest: /opt/imap-rag/app/oauth_users.json
+    mode: "0600"
+    owner: "{{ ansible_user }}"
+
+- name: Build and start application stack
+  ansible.builtin.command: docker compose up -d --build
+  args:
+    chdir: /opt/imap-rag/app
+  become_user: "{{ ansible_user }}"
+  changed_when: false
+
+- name: Wait for MCP server to respond
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ mcp_server_port }}/mcp"
+    method: POST
+    headers:
+      Content-Type: application/json
+      Accept: application/json, text/event-stream
+      Authorization: "Bearer {{ vault_mcp_api_key }}"
+    body_format: json
+    body:
+      jsonrpc: "2.0"
+      id: 1
+      method: initialize
+      params:
+        protocolVersion: "2025-03-26"
+        capabilities: {}
+        clientInfo:
+          name: ansible-healthcheck
+          version: "0.1"
+    status_code: [200]
+  register: health_result
+  until: health_result.status == 200
+  retries: 30
+  delay: 5
+  no_log: true
+
+- name: Check if TLS certificate exists
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ mcp_domain }}/fullchain.pem"
+  register: deploy_tls_cert
+
+- name: Verify HTTPS endpoint
+  ansible.builtin.uri:
+    url: "https://{{ mcp_domain }}/mcp"
+    method: POST
+    headers:
+      Content-Type: application/json
+      Accept: application/json, text/event-stream
+      Authorization: "Bearer {{ vault_mcp_api_key }}"
+    body_format: json
+    body:
+      jsonrpc: "2.0"
+      id: 1
+      method: initialize
+      params:
+        protocolVersion: "2025-03-26"
+        capabilities: {}
+        clientInfo:
+          name: ansible-healthcheck
+          version: "0.1"
+    status_code: [200]
+  register: https_health
+  until: https_health.status == 200
+  retries: 5
+  delay: 3
+  no_log: true
+  when: deploy_tls_cert.stat.exists
+
+- name: Verify containers are running
+  ansible.builtin.command: docker compose ps --format json
+  args:
+    chdir: /opt/imap-rag/app
+  become_user: "{{ ansible_user }}"
+  register: compose_ps
+  changed_when: false
+
+- name: Show container status
+  ansible.builtin.debug:
+    var: compose_ps.stdout

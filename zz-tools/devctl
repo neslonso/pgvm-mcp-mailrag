@@ -1,0 +1,500 @@
+#!/usr/bin/env bash
+# devctl — TUI for managing the pgvm-mcp-mailrag deployment.
+# Uses gum (charm.sh) for interactivity, auto-downloaded on first use.
+set -euo pipefail
+
+GUM_VERSION="0.14.5"
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+CACHE_DIR="${TOOLS_DIR}/.cache"
+GUM_BIN="${CACHE_DIR}/gum"
+ROOT_DIR="$(cd "${TOOLS_DIR}/.." && pwd)"
+VAULT_PASS_FILE="${ROOT_DIR}/.vault_pass"
+
+[[ -t 0 ]] || { echo "devctl requires an interactive terminal"; exit 1; }
+
+# ─── Auto-download gum ───────────────────────────────────────────────────────
+
+detect_platform() {
+  local os arch
+  os="$(uname -s)"   # Darwin / Linux (gum uses capitalized)
+  case "$(uname -m)" in
+    x86_64|amd64) arch="x86_64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  echo "${os}_${arch}"
+}
+
+ensure_gum() {
+  if [[ -x "$GUM_BIN" ]]; then
+    local current
+    current="$("$GUM_BIN" --version 2>/dev/null | awk '{print $NF}' || echo "unknown")"
+    [[ "$current" == "v${GUM_VERSION}" || "$current" == "${GUM_VERSION}" ]] && return 0
+    echo "gum version mismatch (have ${current}, want ${GUM_VERSION}), re-downloading..." >&2
+  fi
+
+  local platform tar_url tar_file
+  platform="$(detect_platform)"
+  tar_url="https://github.com/charmbracelet/gum/releases/download/v${GUM_VERSION}/gum_${GUM_VERSION}_${platform}.tar.gz"
+  tar_file="${CACHE_DIR}/gum.tar.gz"
+
+  echo "Downloading gum ${GUM_VERSION} for ${platform}..." >&2
+  mkdir -p "$CACHE_DIR"
+  curl -fsSL -o "$tar_file" "$tar_url"
+  tar -xzf "$tar_file" -C "$CACHE_DIR" --strip-components=1 --wildcards "*/gum"
+  rm -f "$tar_file"
+  chmod +x "$GUM_BIN"
+  echo "gum ${GUM_VERSION} ready." >&2
+}
+
+# ─── Utility functions ────────────────────────────────────────────────────────
+
+resolve_vm_ip() {
+  local tf_wrapper="${TOOLS_DIR}/tf"
+  local vm_ip
+  if ! vm_ip="$("$tf_wrapper" output -raw vm_ip 2>/dev/null)"; then
+    "$GUM_BIN" style --foreground 1 "ERROR: Could not read vm_ip from Terraform state." \
+      "Have you run './zz-tools/tf apply' yet?"
+    return 1
+  fi
+  echo "$vm_ip"
+}
+
+fix_ssh_key() {
+  local src="${ROOT_DIR}/infra/ssh/mailrag"
+  local dst="${CACHE_DIR}/mailrag-key"
+  cp "$src" "$dst"
+  chmod 600 "$dst"
+  echo "$dst"
+}
+
+show_cmd() {
+  local title="$1"; shift
+  "$GUM_BIN" style --border rounded --border-foreground 4 --padding "0 1" \
+    --bold "$title" "" "$@"
+}
+
+confirm_destructive() {
+  "$GUM_BIN" confirm --default=no "$1"
+}
+
+confirm_normal() {
+  "$GUM_BIN" confirm "$1"
+}
+
+setup_vault_env() {
+  if [[ -f "$VAULT_PASS_FILE" ]]; then
+    export ANSIBLE_VAULT_PASSWORD_FILE="$VAULT_PASS_FILE"
+  fi
+}
+
+ssh_cmd() {
+  local key ip
+  key="$(fix_ssh_key)"
+  ip="$(resolve_vm_ip)" || return 1
+  echo "-i $key -o StrictHostKeyChecking=accept-new debian@$ip"
+}
+
+remote_exec() {
+  local args
+  args="$(ssh_cmd)" || return 1
+  # shellcheck disable=SC2086
+  ssh $args "$@"
+}
+
+# ─── Deploy actions ───────────────────────────────────────────────────────────
+
+action_deploy_full() {
+  confirm_destructive "Proceed with full deploy?" || return 0
+  setup_vault_env
+  "${TOOLS_DIR}/tf" init
+  "${TOOLS_DIR}/tf" apply
+  "${TOOLS_DIR}/ansible-playbook"
+}
+
+action_deploy_terraform() {
+  confirm_destructive "Proceed with Terraform apply?" || return 0
+  "${TOOLS_DIR}/tf" init
+  "${TOOLS_DIR}/tf" apply
+}
+
+action_deploy_ansible() {
+  confirm_normal "Proceed?" || return 0
+  setup_vault_env
+  "${TOOLS_DIR}/ansible-playbook"
+}
+
+action_deploy_recreate() {
+  "$GUM_BIN" style --foreground 1 --bold \
+    "WARNING: This will destroy the VM and recreate it." \
+    "Docker volumes (qdrant_data, indexer_state) will be LOST."
+  confirm_destructive "Recreate the VM?" || return 0
+  setup_vault_env
+  "${TOOLS_DIR}/tf" apply -replace="proxmox_virtual_environment_vm.mailrag"
+  "${TOOLS_DIR}/ansible-playbook"
+}
+
+# ─── Dashboard actions ────────────────────────────────────────────────────────
+
+action_dash_dozzle() {
+  local key ip
+  key="$(fix_ssh_key)"
+  ip="$(resolve_vm_ip)" || return 1
+  "$GUM_BIN" style --foreground 2 "Open http://localhost:8080 after connecting. Ctrl+C to close."
+  ssh -i "$key" -N -o StrictHostKeyChecking=accept-new \
+    -L 8080:localhost:8080 "debian@${ip}"
+}
+
+action_dash_qdrant() {
+  local key ip
+  key="$(fix_ssh_key)"
+  ip="$(resolve_vm_ip)" || return 1
+  "$GUM_BIN" style --foreground 2 "Open http://localhost:6333/dashboard after connecting. Ctrl+C to close."
+  ssh -i "$key" -N -o StrictHostKeyChecking=accept-new \
+    -L 6333:localhost:6333 "debian@${ip}"
+}
+
+action_dash_both() {
+  local key ip
+  key="$(fix_ssh_key)"
+  ip="$(resolve_vm_ip)" || return 1
+  "$GUM_BIN" style --foreground 2 \
+    "Dozzle:  http://localhost:8080" \
+    "Qdrant:  http://localhost:6333/dashboard" \
+    "Ctrl+C to close tunnels."
+  ssh -i "$key" -N -o StrictHostKeyChecking=accept-new \
+    -L 8080:localhost:8080 -L 6333:localhost:6333 "debian@${ip}"
+}
+
+# ─── Status actions ───────────────────────────────────────────────────────────
+
+action_status_containers() {
+  remote_exec "cd /opt/imap-rag/app && docker compose ps"
+}
+
+action_status_logs() {
+  local service
+  service=$("$GUM_BIN" choose --header "Select service:" \
+    qdrant indexer mcp_server dozzle) || return 0
+  "$GUM_BIN" style --foreground 2 "Ctrl+C to stop following."
+  remote_exec "cd /opt/imap-rag/app && docker compose logs -f --tail 100 ${service}"
+}
+
+action_status_vminfo() {
+  remote_exec "echo '── System ──' && uname -a && echo '' \
+    && echo '── Memory ──' && free -h && echo '' \
+    && echo '── Disk ──' && df -h / && echo '' \
+    && echo '── Uptime ──' && uptime"
+}
+
+# ─── SSH action ───────────────────────────────────────────────────────────────
+
+action_ssh() {
+  local key ip
+  key="$(fix_ssh_key)"
+  ip="$(resolve_vm_ip)" || return 1
+  ssh -i "$key" -o StrictHostKeyChecking=accept-new "debian@${ip}"
+}
+
+# ─── Info screens ─────────────────────────────────────────────────────────────
+
+action_info_architecture() {
+  "$GUM_BIN" pager <<'ARCH'
+╔══════════════════════════════════════════════════════════════╗
+║                    ARCHITECTURE OVERVIEW                     ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║   Claude Desktop ──HTTPS──▶ Nginx (:443)                    ║
+║                               │                              ║
+║                               ▼                              ║
+║                          MCP Server (:8765)                  ║
+║                           │       │                          ║
+║                    search │       │ fetch thread             ║
+║                           ▼       ▼                          ║
+║                        Qdrant   IMAP Servers                 ║
+║                       (:6333)   (external)                   ║
+║                           ▲                                  ║
+║                    upsert │                                  ║
+║                           │                                  ║
+║                        Indexer                               ║
+║                           │                                  ║
+║                    read   │                                  ║
+║                           ▼                                  ║
+║                      IMAP Servers ──▶ OpenAI API             ║
+║                      (external)      (embeddings)            ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  All services run as Docker containers on a single           ║
+║  Debian 12 VM (Proxmox). Nginx is on the host (not Docker). ║
+║  All container ports bound to 127.0.0.1 (localhost only).    ║
+║  Only Nginx (:80/:443) is exposed to the internet.           ║
+╚══════════════════════════════════════════════════════════════╝
+ARCH
+}
+
+action_info_containers() {
+  "$GUM_BIN" pager <<'CONTAINERS'
+╔══════════════════════════════════════════════════════════════╗
+║                       CONTAINERS                             ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║  qdrant (qdrant/qdrant:v1.17.1)                             ║
+║  ─────────────────────────────────                          ║
+║  Vector database. Stores email embeddings in a single        ║
+║  "emails" collection (1536 dims, cosine distance).           ║
+║  Port 6333, localhost only. Data in qdrant_data volume.      ║
+║  Healthcheck: TCP port 6333.                                 ║
+║                                                              ║
+║  indexer (Python 3.12)                                       ║
+║  ─────────────────────                                      ║
+║  Background daemon. Reads emails from IMAP accounts,         ║
+║  generates embeddings via OpenAI API, upserts to Qdrant.     ║
+║  Polls every 300s (configurable). Looks back 730 days.       ║
+║  State in indexer_state volume. No exposed ports.            ║
+║  Config: accounts.json (IMAP credentials from vault).        ║
+║                                                              ║
+║  mcp_server (Python 3.12)                                    ║
+║  ────────────────────────                                   ║
+║  MCP Streamable HTTP server. Exposes 3 tools to Claude:      ║
+║  • search_emails — semantic + metadata hybrid search         ║
+║  • get_thread — fetch full email thread via IMAP             ║
+║  • get_recent_emails — latest emails by account              ║
+║  Port 8765, localhost only. Nginx proxies /mcp from :443.    ║
+║  Auth: Bearer token (MCP_API_KEY from vault).                ║
+║                                                              ║
+║  dozzle (amir20/dozzle:latest)                               ║
+║  ─────────────────────────────                              ║
+║  Web UI for viewing container logs in real time.             ║
+║  Port 8080, localhost only. Read-only Docker socket.         ║
+║  Access via SSH tunnel → http://localhost:8080                ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  Docker volumes:                                             ║
+║  • qdrant_data   — vector embeddings (persistent)            ║
+║  • indexer_state  — indexer progress checkpoint (persistent)  ║
+║  Volumes survive container restarts and redeployments.       ║
+║  Only lost with: docker compose down -v                      ║
+╚══════════════════════════════════════════════════════════════╝
+CONTAINERS
+}
+
+action_info_dataflow() {
+  "$GUM_BIN" pager <<'DATAFLOW'
+╔══════════════════════════════════════════════════════════════╗
+║                        DATA FLOW                             ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║  INDEXING (background, every 5 minutes)                      ║
+║  ──────────────────────────────────────                     ║
+║  1. Indexer connects to each IMAP account in accounts.json   ║
+║  2. Fetches emails newer than last checkpoint                ║
+║  3. Chunks email body (4000-6000 chars)                      ║
+║  4. Calls OpenAI text-embedding-3-small (1536 dims)          ║
+║  5. Upserts vectors to Qdrant with metadata payload          ║
+║     (from, to, cc, subject, date, thread_id, account_id)     ║
+║  6. Saves checkpoint to indexer_state volume                 ║
+║                                                              ║
+║  QUERYING (on demand from Claude Desktop)                    ║
+║  ────────────────────────────────────────                   ║
+║  1. Claude Desktop sends MCP request to                      ║
+║     https://mcp-mailrag.example.com/mcp                   ║
+║  2. Nginx (TLS) → proxy_pass to mcp_server:8765             ║
+║  3. Bearer token validated                                   ║
+║  4. search_emails:                                           ║
+║     a. Embed query via OpenAI                                ║
+║     b. Semantic search in Qdrant (cosine, threshold 0.3)     ║
+║     c. Metadata search in Qdrant (subject/from keywords)     ║
+║     d. Merge + deduplicate results                           ║
+║  5. get_thread:                                              ║
+║     a. Find thread_id in Qdrant                              ║
+║     b. Fetch full bodies from IMAP (live, not stored)        ║
+║  6. Results returned to Claude for email drafting            ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  KEY: Email bodies are NOT stored in Qdrant. Only metadata   ║
+║  and embeddings. Full content is fetched live from IMAP.     ║
+╚══════════════════════════════════════════════════════════════╝
+DATAFLOW
+}
+
+action_info_decisions() {
+  "$GUM_BIN" pager <<'DECISIONS'
+╔══════════════════════════════════════════════════════════════╗
+║                     KEY DECISIONS                            ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║  Transport:    MCP Streamable HTTP (not SSE, deprecated)     ║
+║  Auth:         Shared Bearer token via TokenVerifier          ║
+║  Embeddings:   OpenAI text-embedding-3-small, 1536 dims      ║
+║  Score:        Cosine similarity, threshold 0.3               ║
+║  Thread ID:    References[0] → In-Reply-To → self (JWZ)     ║
+║  Point ID:     UUID5 from Message-ID (idempotent upserts)    ║
+║  Dedup:        Batch check in Qdrant (not per-email)         ║
+║  Bodies:       NOT in Qdrant — live IMAP fetch               ║
+║  State:        Terraform local state (no remote backend)     ║
+║  Deploy:       Manual (tf apply + ansible-playbook)          ║
+║  TLS:          Let's Encrypt via Certbot, auto-renewal       ║
+║  Network:      Cloud-init snippet for OVH /32 failover       ║
+║  Logs:         Docker json-file, 50MB × 3 files, + Dozzle   ║
+║                                                              ║
+╠══════════════════════════════════════════════════════════════╣
+║  Full decision log: .claude/.auto-planning/DECISIONS.md      ║
+╚══════════════════════════════════════════════════════════════╝
+DECISIONS
+}
+
+action_info_config() {
+  "$GUM_BIN" pager <<'CONFIG'
+╔══════════════════════════════════════════════════════════════╗
+║                    KEY CONFIG FILES                           ║
+╠══════════════════════════════════════════════════════════════╣
+║                                                              ║
+║  infra/terraform/terraform.tfvars        Proxmox creds,      ║
+║                                          VM specs, network   ║
+║                                          (gitignored)        ║
+║                                                              ║
+║  infra/ansible/vault.yml                 Secrets: OpenAI     ║
+║                                          key, MCP key, IMAP  ║
+║                                          accounts, deploy    ║
+║                                          key (encrypted)     ║
+║                                                              ║
+║  infra/ansible/group_vars/all.yml        Non-secret config:  ║
+║                                          domain, ports,      ║
+║                                          polling intervals   ║
+║                                                              ║
+║  infra/proxmox-snippets/                 Cloud-init network  ║
+║    mailrag-network-config.yaml           snippet (gitignored)║
+║    mailrag-network-config.yaml.example   Template (tracked)  ║
+║                                                              ║
+║  app/.env                                Generated by        ║
+║                                          Ansible on VM       ║
+║                                          (never edit manual) ║
+║                                                              ║
+║  app/accounts.json                       Generated by        ║
+║                                          Ansible from vault  ║
+║                                                              ║
+║  .vault_pass                             Vault password      ║
+║                                          (gitignored)        ║
+║                                                              ║
+╚══════════════════════════════════════════════════════════════╝
+CONFIG
+}
+
+# ─── Menus ────────────────────────────────────────────────────────────────────
+
+menu_deploy() {
+  while true; do
+    clear
+    "$GUM_BIN" style --border rounded --border-foreground 4 --padding "0 1" \
+      "Deploy commands:" \
+      "  Full deploy   : tf init && tf apply && ansible-playbook" \
+      "  Terraform only: tf init && tf apply" \
+      "  Ansible only  : ansible-playbook" \
+      "  Recreate VM   : tf apply -replace=...vm.mailrag && ansible-playbook"
+    local choice
+    choice=$("$GUM_BIN" choose --header "Select action:" \
+      "Full deploy" \
+      "Terraform only" \
+      "Ansible only" \
+      "Recreate VM" \
+      "← Back") || return 0
+    case "$choice" in
+      "Full deploy")     action_deploy_full ;;
+      "Terraform only")  action_deploy_terraform ;;
+      "Ansible only")    action_deploy_ansible ;;
+      "Recreate VM")     action_deploy_recreate ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+menu_dashboards() {
+  while true; do
+    clear
+    "$GUM_BIN" style --border rounded --border-foreground 4 --padding "0 1" \
+      "Dashboard tunnels:" \
+      "  Dozzle : ssh -L 8080:localhost:8080 → http://localhost:8080" \
+      "  Qdrant : ssh -L 6333:localhost:6333 → http://localhost:6333/dashboard" \
+      "  Both   : ssh -L 8080:... -L 6333:..."
+    local choice
+    choice=$("$GUM_BIN" choose --header "Select dashboard:" \
+      "Dozzle" \
+      "Qdrant" \
+      "Both" \
+      "← Back") || return 0
+    case "$choice" in
+      "Dozzle")  action_dash_dozzle ;;
+      "Qdrant")  action_dash_qdrant ;;
+      "Both")    action_dash_both ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+menu_status() {
+  while true; do
+    clear
+    "$GUM_BIN" style --border rounded --border-foreground 4 --padding "0 1" \
+      "Status commands (run on VM via SSH):" \
+      "  Container status : docker compose ps" \
+      "  Container logs   : docker compose logs -f <service>" \
+      "  VM info          : uname, free, df, uptime"
+    local choice
+    choice=$("$GUM_BIN" choose --header "Select:" \
+      "Container status" \
+      "Container logs" \
+      "VM info" \
+      "← Back") || return 0
+    case "$choice" in
+      "Container status") action_status_containers ;;
+      "Container logs")   action_status_logs ;;
+      "VM info")          action_status_vminfo ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+menu_info() {
+  while true; do
+    clear
+    local choice
+    choice=$("$GUM_BIN" choose --header "Info" \
+      "Architecture overview" \
+      "Containers" \
+      "Data flow" \
+      "Key decisions" \
+      "Config files" \
+      "← Back") || return 0
+    case "$choice" in
+      "Architecture"*)  action_info_architecture ;;
+      "Containers")     action_info_containers ;;
+      "Data flow")      action_info_dataflow ;;
+      "Key decisions")  action_info_decisions ;;
+      "Config files")   action_info_config ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+ensure_gum
+
+while true; do
+  clear
+  choice=$("$GUM_BIN" choose --header "pgvm-mcp-mailrag — devctl" \
+    "Deploy" \
+    "Dashboards" \
+    "Status" \
+    "SSH       → ssh debian@VM_IP" \
+    "Info" \
+    "Quit") || exit 0
+  case "$choice" in
+    "Deploy")      menu_deploy ;;
+    "Dashboards")  menu_dashboards ;;
+    "Status")      menu_status ;;
+    "SSH"*)        action_ssh ;;
+    "Info")        menu_info ;;
+    "Quit")        exit 0 ;;
+  esac
+done

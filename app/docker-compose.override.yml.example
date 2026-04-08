@@ -1,0 +1,13 @@
+# Local development overrides.
+# Copy to docker-compose.override.yml (gitignored) and adjust as needed.
+# Loaded automatically by `docker compose up` — no -f flags required.
+services:
+  qdrant:
+    ports:
+      - "6333:6333"          # Expose Qdrant dashboard (prod binds 127.0.0.1 only)
+
+  mcp_server:
+    ports:
+      - "8765:8765"          # Expose without 127.0.0.1 binding for external testing
+    environment:
+      - LOG_LEVEL=DEBUG

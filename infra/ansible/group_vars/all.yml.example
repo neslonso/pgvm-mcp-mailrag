@@ -1,0 +1,14 @@
+---
+# Ansible variables — copy to all.yml and adjust before running playbook
+mcp_domain: mcp-mailrag.your-domain.example.com
+certbot_email: admin@your-domain.example.com
+app_repo_url: git@github.com:your-org/your-repo.git
+
+# Non-secret application config
+qdrant_host: qdrant
+qdrant_port: 6333
+indexer_poll_interval_seconds: 300
+indexer_lookback_days: 730
+indexer_batch_size: 50
+mcp_server_host: "0.0.0.0"
+mcp_server_port: 8765

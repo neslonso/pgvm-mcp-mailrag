@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Wrapper for Terraform — downloads the binary on first use.
+# Usage: ./zz-tools/tf init | plan | apply | destroy | ...
+set -euo pipefail
+
+TERRAFORM_VERSION="1.12.0"
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+CACHE_DIR="${TOOLS_DIR}/.cache"
+TF_BIN="${CACHE_DIR}/terraform"
+TF_DIR="$(cd "${TOOLS_DIR}/../infra/terraform" && pwd)"
+
+# --- Auto-detect OS and arch ---
+detect_platform() {
+  local os arch
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  case "$(uname -m)" in
+    x86_64|amd64) arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  echo "${os}_${arch}"
+}
+
+# --- Download terraform if missing ---
+ensure_terraform() {
+  if [[ -x "$TF_BIN" ]]; then
+    local current
+    current="$("$TF_BIN" version -json 2>/dev/null | python3 -c "import sys,json;print(json.load(sys.stdin)['terraform_version'])" 2>/dev/null || echo "unknown")"
+    if [[ "$current" == "$TERRAFORM_VERSION" ]]; then
+      return 0
+    fi
+    echo "Terraform version mismatch (have ${current}, want ${TERRAFORM_VERSION}), re-downloading..."
+  fi
+
+  local platform zip_url zip_file
+  platform="$(detect_platform)"
+  zip_url="https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_${platform}.zip"
+  zip_file="${CACHE_DIR}/terraform.zip"
+
+  echo "Downloading Terraform ${TERRAFORM_VERSION} for ${platform}..."
+  mkdir -p "$CACHE_DIR"
+  curl -fsSL -o "$zip_file" "$zip_url"
+  unzip -o -q "$zip_file" -d "$CACHE_DIR"
+  rm -f "$zip_file"
+  chmod +x "$TF_BIN"
+  echo "Terraform ${TERRAFORM_VERSION} ready at ${TF_BIN}"
+}
+
+# --- DNS check: domain must resolve to VM IP ---
+check_dns() {
+  local ansible_dir="${TOOLS_DIR}/../infra/ansible"
+  local domain ip_cidr expected_ip resolved_ip
+
+  # Read mcp_domain from group_vars/all.yml
+  domain="$(grep '^mcp_domain:' "${ansible_dir}/group_vars/all.yml" | awk '{print $2}' || true)"
+  if [[ -z "$domain" ]]; then
+    echo "WARNING: Could not read mcp_domain from group_vars/all.yml — skipping DNS check" >&2
+    return 0
+  fi
+
+  # Read vm_ip_cidr from terraform.tfvars
+  ip_cidr="$(grep '^vm_ip_cidr' "${TF_DIR}/terraform.tfvars" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/' || true)"
+  if [[ -z "$ip_cidr" ]]; then
+    echo "WARNING: Could not read vm_ip_cidr from terraform.tfvars — skipping DNS check" >&2
+    return 0
+  fi
+  expected_ip="${ip_cidr%%/*}"
+
+  # Resolve domain
+  if ! command -v dig &>/dev/null; then
+    echo "WARNING: dig not found — skipping DNS check" >&2
+    return 0
+  fi
+  resolved_ip="$(dig +short "$domain" | tail -1)"
+
+  if [[ "$resolved_ip" == "$expected_ip" ]]; then
+    echo "DNS OK: ${domain} → ${resolved_ip}" >&2
+    return 0
+  fi
+
+  local msg="DNS MISMATCH: ${domain} resolves to '${resolved_ip}' but expected '${expected_ip}'"
+  if [[ "${1:-}" == "apply" ]]; then
+    echo "ERROR: ${msg}" >&2
+    echo "  Fix the DNS A record before running apply." >&2
+    exit 1
+  else
+    echo "WARNING: ${msg}" >&2
+  fi
+}
+
+# --- Main ---
+ensure_terraform
+cd "$TF_DIR"
+check_dns "${1:-}"
+exec "$TF_BIN" "$@"

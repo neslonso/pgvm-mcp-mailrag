@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pgvm-mcp-mailrag-shared"
+version = "0.1.0"
+description = "Shared models and clients for pgvm-mcp-mailrag"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7,<3",
+    "openai>=1.30,<2",
+    "qdrant-client>=1.9,<2",
+    "imap-tools>=1.7,<2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]

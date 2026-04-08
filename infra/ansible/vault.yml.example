@@ -1,0 +1,43 @@
+---
+# Ansible Vault — encrypted secrets for production deployment.
+#
+# HOW TO CREATE:
+#   1. Copy this file to vault.yml
+#   2. Fill in all values with real secrets
+#   3. Encrypt it:
+#        ansible-vault encrypt infra/ansible/vault.yml
+#   4. Store the vault password securely (e.g. in .vault_pass, which is gitignored)
+#
+# HOW TO EDIT later:
+#   ansible-vault edit infra/ansible/vault.yml
+#
+# HOW TO VIEW:
+#   ansible-vault view infra/ansible/vault.yml
+
+# --- API keys ---
+vault_openai_api_key: "sk-changeme"
+vault_mcp_api_key: "changeme-generate-a-strong-random-token"
+
+# --- GitHub deploy key (private key, Ed25519) ---
+# Generate with: ssh-keygen -t ed25519 -C "github-deploy-readonly" -f github-deploy
+# Add the .pub to the GitHub repo (Settings → Deploy Keys, read-only)
+vault_github_deploy_key: |
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  paste-your-private-key-here
+  -----END OPENSSH PRIVATE KEY-----
+
+# --- IMAP accounts (list of objects, maps to accounts.json) ---
+vault_imap_accounts:
+  - id: "account-1"
+    host: "mail.example.com"
+    port: 993
+    user: "user@example.com"
+    password: "changeme"
+    mailboxes:
+      - "INBOX"
+
+# --- OAuth users (list of objects, maps to oauth_users.json) ---
+# Generate password hashes with: ./zz-tools/hash-password
+vault_oauth_users:
+  - username: "admin"
+    password_hash: "$2b$12$REPLACE_WITH_OUTPUT_OF_HASH_SCRIPT"

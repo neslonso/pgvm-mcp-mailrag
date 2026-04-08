@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+.mypy_cache/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.mcp.json
+app/accounts.json
+app/accounts.prod.json
+app/oauth_users.json
+app/.env.prod
+
+# Docker
+docker-compose.override.yml
+
+# Terraform
+infra/terraform/.terraform/
+infra/terraform/*.tfstate
+infra/terraform/*.tfstate.backup
+infra/terraform/terraform.tfvars
+# infra/terraform/.terraform.lock.hcl  # DO NOT ignore — HashiCorp recommends committing it
+
+# Proxmox snippets (contain real IPs/MACs — .example is tracked)
+infra/proxmox-snippets/mailrag-network-config.yaml
+
+# SSH (private keys — public keys are safe to track)
+infra/ssh/mailrag
+infra/ssh/github-deploy
+
+# Ansible
+*.retry
+.vault_pass
+infra/ansible/vault.yml
+infra/ansible/group_vars/all.yml
+
+# Indexer state (persisted via Docker volume, not in repo)
+app/indexer/state/*.json
+
+# Agent planning artifacts (contain real infra names/domains)
+.claude/.auto-planning/
+.planning/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local tools (downloaded binaries)
+zz-tools/.cache/

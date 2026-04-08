@@ -1,0 +1,10 @@
+[
+  {
+    "id": "soporte",
+    "host": "mail.example.com",
+    "port": 993,
+    "user": "soporte@example.com",
+    "password": "changeme",
+    "mailboxes": ["INBOX", "Sent"]
+  }
+]
