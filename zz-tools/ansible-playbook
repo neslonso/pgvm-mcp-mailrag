@@ -5,16 +5,19 @@
 set -euo pipefail
 
 ANSIBLE_VERSION="11.6.0"
+ANSIBLE_PYTHON_VERSION="3.13"  # only used for the uv fallback
 TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
 VENV_DIR="${TOOLS_DIR}/.cache/ansible-venv"
 ANSIBLE_BIN="${VENV_DIR}/bin/ansible-playbook"
 ANSIBLE_DIR="$(cd "${TOOLS_DIR}/../infra/ansible" && pwd)"
 
 # --- Install Ansible if missing or wrong version ---
+# Uses python3 when available; otherwise falls back to uv, which downloads
+# its own interpreter (pinned to a Python release this Ansible supports).
 ensure_ansible() {
   if [[ -x "$ANSIBLE_BIN" ]]; then
     local current
-    current="$("${VENV_DIR}/bin/pip" show ansible 2>/dev/null | grep '^Version:' | awk '{print $2}' || echo "unknown")"
+    current="$("${VENV_DIR}/bin/python" -c "from importlib.metadata import version; print(version('ansible'))" 2>/dev/null || echo "unknown")"
     if [[ "$current" == "$ANSIBLE_VERSION" ]]; then
       return 0
     fi
@@ -22,9 +25,17 @@ ensure_ansible() {
   fi
 
   echo "Installing Ansible ${ANSIBLE_VERSION} in venv..."
-  python3 -m venv "$VENV_DIR"
-  "${VENV_DIR}/bin/pip" install --quiet --upgrade pip
-  "${VENV_DIR}/bin/pip" install --quiet "ansible==${ANSIBLE_VERSION}"
+  if command -v python3 &>/dev/null; then
+    python3 -m venv --clear "$VENV_DIR"
+    "${VENV_DIR}/bin/pip" install --quiet --upgrade pip
+    "${VENV_DIR}/bin/pip" install --quiet "ansible==${ANSIBLE_VERSION}"
+  elif command -v uv &>/dev/null; then
+    uv venv --quiet --clear --python "$ANSIBLE_PYTHON_VERSION" "$VENV_DIR"
+    uv pip install --quiet --python "${VENV_DIR}/bin/python" "ansible==${ANSIBLE_VERSION}"
+  else
+    echo "ERROR: need python3 or uv (https://docs.astral.sh/uv/) to install Ansible." >&2
+    exit 1
+  fi
   echo "Ansible ${ANSIBLE_VERSION} ready at ${VENV_DIR}"
 }
 
