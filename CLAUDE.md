@@ -4,6 +4,17 @@
 
 pgvm-mcp-mailrag: MCP server that gives Claude Desktop semantic search access to shared IMAP mailboxes for email drafting assistance.
 
+## Context Recovery
+
+**Always start by reading these files in order:**
+
+1. `.claude/.auto-planning/STATE.md` — Current position, blockers, next action
+2. `.claude/.auto-planning/OPEN-QUESTIONS.md` — Unresolved items (may block progress)
+3. `.claude/.auto-planning/ROADMAP.md` — Phase overview and progress
+4. The phase plan for current work: `.claude/.auto-planning/phases/XX-name-PLAN.md`
+
+**Before making any architectural change**, check `.claude/.auto-planning/DECISIONS.md` for existing decisions. Do not reverse accepted decisions without stakeholder approval.
+
 ## Key Decisions Summary
 
 - **MCP transport:** Streamable HTTP (NOT SSE — SSE is deprecated)
@@ -340,3 +351,23 @@ MCP server that gives AI assistants (Claude Desktop, ChatGPT) semantic search ac
 - `mcp_server`: Python 3.12, depends on qdrant (healthcheck), exposed on 127.0.0.1:8765
 - `dozzle`: Log viewer UI on port 8080 (reads Docker socket)
 <!-- GSD:architecture-end -->
+
+<!-- GSD:workflow-start source:GSD defaults -->
+## GSD Workflow Enforcement
+
+Before using Edit, Write, or other file-changing tools, start work through a GSD command so planning artifacts and execution context stay in sync.
+
+Use these entry points:
+- `/gsd:quick` for small fixes, doc updates, and ad-hoc tasks
+- `/gsd:debug` for investigation and bug fixing
+- `/gsd:execute-phase` for planned phase work
+
+Do not make direct repo edits outside a GSD workflow unless the user explicitly asks to bypass it.
+<!-- GSD:workflow-end -->
+
+<!-- GSD:profile-start -->
+## Developer Profile
+
+> Profile not yet configured. Run `/gsd:profile-user` to generate your developer profile.
+> This section is managed by `generate-claude-profile` -- do not edit manually.
+<!-- GSD:profile-end -->
