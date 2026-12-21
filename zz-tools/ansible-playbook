@@ -72,7 +72,24 @@ fix_ssh_key_perms() {
   echo "$dst"
 }
 
+# --- Fail early if the SSH client is missing (Ansible needs it to reach the VM) ---
+# Skipped for invocations that never connect, such as --version or --syntax-check.
+require_ssh() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --version|--syntax-check|--help|-h|--list-tasks|--list-tags|--list-hosts) return 0 ;;
+    esac
+  done
+  if ! command -v ssh &>/dev/null; then
+    echo "ERROR: 'ssh' not found — Ansible needs an SSH client to reach the VM." >&2
+    echo "  Install it first (Debian/Ubuntu: sudo apt-get install -y openssh-client)." >&2
+    exit 1
+  fi
+}
+
 # --- Main ---
+require_ssh "$@"
 ensure_ansible
 ensure_collections
 
