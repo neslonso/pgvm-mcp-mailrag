@@ -28,6 +28,18 @@ header() { echo -e "\n${YELLOW}=== $1 ===${NC}\n"; }
 FAILURES=0
 
 # ---------------------------------------------------------------------------
+# Python launcher: python3 when available, otherwise uv's managed interpreter
+# ---------------------------------------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+    py() { python3 "$@"; }
+elif command -v uv >/dev/null 2>&1; then
+    py() { uv run --quiet --no-project python "$@"; }
+else
+    echo "ERROR: need python3 or uv (https://docs.astral.sh/uv/) to run this script." >&2
+    exit 1
+fi
+
+# ---------------------------------------------------------------------------
 # MCP Streamable HTTP helper: initialize session + call tools/list
 #
 # MCP's Streamable HTTP transport requires a session handshake:
@@ -88,7 +100,7 @@ mcp_call_tools_list() {
         return
     fi
 
-    if echo "$JSON_DATA" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'tools' in d.get('result',{})" 2>/dev/null; then
+    if echo "$JSON_DATA" | py -c "import sys,json; d=json.load(sys.stdin); assert 'tools' in d.get('result',{})" 2>/dev/null; then
         MCP_TOOLS_OK=1
     else
         MCP_TOOLS_ERROR="tools/list JSON missing result.tools (data: ${JSON_DATA:0:200})"
@@ -133,7 +145,7 @@ RESPONSE=$(curl -s -w "\n%{http_code}" "https://${MCP_DOMAIN}/.well-known/oauth-
 BODY=$(echo "$RESPONSE" | head -n -1)
 STATUS=$(echo "$RESPONSE" | tail -n 1)
 
-if [ "$STATUS" = "200" ] && echo "$BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'authorization_endpoint' in d" 2>/dev/null; then
+if [ "$STATUS" = "200" ] && echo "$BODY" | py -c "import sys,json; d=json.load(sys.stdin); assert 'authorization_endpoint' in d" 2>/dev/null; then
     pass "GET /.well-known/oauth-authorization-server -> 200 with authorization_endpoint"
 else
     fail "GET /.well-known/oauth-authorization-server -> HTTP ${STATUS} (expected 200 with authorization_endpoint)"
@@ -144,7 +156,7 @@ RESPONSE=$(curl -s -w "\n%{http_code}" "https://${MCP_DOMAIN}/.well-known/oauth-
 BODY=$(echo "$RESPONSE" | head -n -1)
 STATUS=$(echo "$RESPONSE" | tail -n 1)
 
-if [ "$STATUS" = "200" ] && echo "$BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'resource' in d" 2>/dev/null; then
+if [ "$STATUS" = "200" ] && echo "$BODY" | py -c "import sys,json; d=json.load(sys.stdin); assert 'resource' in d" 2>/dev/null; then
     pass "GET /.well-known/oauth-protected-resource -> 200 with resource"
 else
     fail "GET /.well-known/oauth-protected-resource -> HTTP ${STATUS} (expected 200 with resource)"
@@ -173,8 +185,8 @@ BODY=$(echo "$RESPONSE" | head -n -1)
 STATUS=$(echo "$RESPONSE" | tail -n 1)
 
 if [ "$STATUS" = "200" ] || [ "$STATUS" = "201" ]; then
-    CLIENT_ID=$(echo "$BODY" | python3 -c "import sys,json; print(json.load(sys.stdin)['client_id'])" 2>/dev/null || echo "")
-    CLIENT_SECRET=$(echo "$BODY" | python3 -c "import sys,json; print(json.load(sys.stdin)['client_secret'])" 2>/dev/null || echo "")
+    CLIENT_ID=$(echo "$BODY" | py -c "import sys,json; print(json.load(sys.stdin)['client_id'])" 2>/dev/null || echo "")
+    CLIENT_SECRET=$(echo "$BODY" | py -c "import sys,json; print(json.load(sys.stdin)['client_secret'])" 2>/dev/null || echo "")
     if [ -n "$CLIENT_ID" ] && [ -n "$CLIENT_SECRET" ]; then
         pass "POST /register -> ${STATUS} with client_id=${CLIENT_ID:0:8}..."
     else
@@ -191,8 +203,8 @@ if [ -z "$CLIENT_ID" ]; then
 else
     # Step 2: Generate PKCE pair
     info "Step 2: Generating PKCE code_verifier and code_challenge..."
-    CODE_VERIFIER=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
-    CODE_CHALLENGE=$(python3 -c "
+    CODE_VERIFIER=$(py -c "import secrets; print(secrets.token_urlsafe(32))")
+    CODE_CHALLENGE=$(py -c "
 import hashlib, base64
 v = '${CODE_VERIFIER}'.encode('ascii')
 d = hashlib.sha256(v).digest()
@@ -225,7 +237,7 @@ print(base64.urlsafe_b64encode(d).rstrip(b'=').decode('ascii'))
         STATUS=$(echo "$RESPONSE" | tail -n 1)
 
         if [ "$STATUS" = "200" ]; then
-            ACCESS_TOKEN=$(echo "$BODY" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])" 2>/dev/null || echo "")
+            ACCESS_TOKEN=$(echo "$BODY" | py -c "import sys,json; print(json.load(sys.stdin)['access_token'])" 2>/dev/null || echo "")
             if [ -n "$ACCESS_TOKEN" ]; then
                 pass "POST /token -> 200 with access_token=${ACCESS_TOKEN:0:8}..."
             else
