@@ -25,7 +25,8 @@ detect_platform() {
 ensure_terraform() {
   if [[ -x "$TF_BIN" ]]; then
     local current
-    current="$("$TF_BIN" version -json 2>/dev/null | python3 -c "import sys,json;print(json.load(sys.stdin)['terraform_version'])" 2>/dev/null || echo "unknown")"
+    current="$("$TF_BIN" version -json 2>/dev/null | sed -n 's/.*"terraform_version": *"\([^"]*\)".*/\1/p' || true)"
+    current="${current:-unknown}"
     if [[ "$current" == "$TERRAFORM_VERSION" ]]; then
       return 0
     fi
