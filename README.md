@@ -38,7 +38,7 @@ All services run as Docker containers on a single Debian 12 VM (Proxmox). Nginx 
 - An OpenAI API key
 - A domain name with DNS pointing to the VM IP
 
-No local runtime dependencies beyond `bash`, `curl`, `python3`, and `unzip`. Terraform and Ansible are downloaded automatically by the wrapper scripts.
+No local runtime dependencies beyond `bash`, `curl`, `unzip`, and either `python3` or [uv](https://docs.astral.sh/uv/). Terraform and Ansible are downloaded automatically by the wrapper scripts.
 
 ## Setup
 
@@ -128,7 +128,9 @@ Terraform and Ansible are not installed globally. Repo wrappers download and cac
 | Script | What it does |
 |--------|-------------|
 | `./zz-tools/tf` | Downloads Terraform, runs DNS check, executes in `infra/terraform/` |
-| `./zz-tools/ansible-playbook` | Installs Ansible in a venv, resolves VM IP from Terraform state, runs playbook |
+| `./zz-tools/ansible-playbook` | Installs Ansible in a venv (with `python3`, or with `uv` if there is no `python3`), resolves VM IP from Terraform state, runs playbook |
+| `./zz-tools/hash-password` | Generates a bcrypt hash for `oauth_users.json`. Runs through `uv`; without it, `pip install bcrypt` and run `python3 zz-tools/hash-password` |
+| `./zz-tools/test-oauth.sh` | Manual OAuth flow check against a deployed server (uses `python3`, or `uv` as fallback) |
 | `./zz-tools/devctl` | TUI that wraps deploy, SSH, dashboards, status, and project info |
 
 All binaries and venvs are cached in `zz-tools/.cache/` (gitignored). `devctl` downloads [gum](https://github.com/charmbracelet/gum) on first use.
