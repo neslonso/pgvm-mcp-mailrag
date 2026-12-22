@@ -2,372 +2,248 @@
 
 ## Project
 
-pgvm-mcp-mailrag: MCP server that gives Claude Desktop semantic search access to shared IMAP mailboxes for email drafting assistance.
+pgvm-mcp-mailrag is an MCP server that gives AI assistants semantic search
+over shared IMAP mailboxes, so operators can draft replies with the email
+history as context. An indexer embeds email into Qdrant; the MCP server exposes
+search tools over Streamable HTTP. Claude Desktop connects with a shared Bearer
+token and ChatGPT connects with OAuth 2.1, both through the same server.
 
-## Context Recovery
+The repository is public. The system runs in production on a single VM.
 
-**Always start by reading these files in order:**
+## Reference material
 
-1. `.claude/.auto-planning/STATE.md` — Current position, blockers, next action
-2. `.claude/.auto-planning/OPEN-QUESTIONS.md` — Unresolved items (may block progress)
-3. `.claude/.auto-planning/ROADMAP.md` — Phase overview and progress
-4. The phase plan for current work: `.claude/.auto-planning/phases/XX-name-PLAN.md`
+`docs/IA/` holds what cannot be read from the code. Use it as reference, not
+as a status tracker; there is no state or roadmap file.
 
-**Before making any architectural change**, check `.claude/.auto-planning/DECISIONS.md` for existing decisions. Do not reverse accepted decisions without stakeholder approval.
+| File | Read it when |
+|------|--------------|
+| `docs/IA/decisions.md` | Before any architectural change. `ADR-xxx` comments in the code point here |
+| `docs/IA/oauth-decisions.md` | Working on `app/mcp_server/oauth_*.py`, `login.py` or `main.py`. `D-xx` comments point here, and the numbering restarts per source file |
+| `docs/IA/requirements.md` | A comment or test cites an ID such as `PROV-03` or `TEST-04` |
+| `docs/IA/technical-notes.md` | Touching the MCP SDK auth integration, Nginx, Docker mounts, bcrypt or Terraform |
+| `docs/IA/backlog.md` | Looking for known defects, or before trusting that something works |
 
-## Key Decisions Summary
+Do not reverse an accepted decision without the owner's approval. When a
+decision changes, update its entry instead of deleting it.
 
-- **MCP transport:** Streamable HTTP (NOT SSE — SSE is deprecated)
-- **Auth:** FastMCP native `TokenVerifier` with shared Bearer token
-- **Embeddings:** OpenAI text-embedding-3-small, 1536 dims, 4000-6000 char input
-- **Thread ID:** `References[0]` → `In-Reply-To` → self (JWZ algorithm)
-- **Score threshold:** 0.3 (not 0.5)
-- **Duplicate check:** Batch (not per-email)
-- **Qdrant indexes:** date (datetime), account_id (keyword), from (keyword), thread_id (keyword), message_id (keyword)
+## Key decisions
 
-## Development Rules
+- **MCP transport:** Streamable HTTP, not SSE (deprecated).
+- **Auth:** one `OAuthProvider` passed to FastMCP as `auth_server_provider`.
+  It checks the shared secret (`MCP_API_KEY`) first, then OAuth tokens.
+  FastMCP rejects `auth_server_provider` together with `token_verifier`.
+- **OAuth state:** clients, codes and tokens live in memory. Restarting
+  `mcp_server` signs every ChatGPT user out.
+- **OAuth users:** `oauth_users.json`, an object keyed by username, with
+  bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with
+  `zz-tools/hash-password`.
+- **Embeddings:** OpenAI `text-embedding-3-small`, 1536 dimensions, body
+  truncated to 6000 characters.
+- **Search:** hybrid. Vector search plus full-text search on `from`, `to` and
+  `subject`, merged. Score threshold 0.3.
+- **Thread ID:** `References[0]`, else `In-Reply-To`, else the message itself.
+- **Point IDs:** UUID5 of the Message-ID, so upserts are idempotent.
+- **Duplicate check:** per batch, not per email.
+- **IMAP accounts:** `accounts.json`, mounted read-only.
+- **Deployment:** manual, with Ansible. There is no CI/CD.
 
-1. **Follow the phase order** in ROADMAP.md. Each phase must validate before moving to the next.
-2. **Update STATE.md** at the start and end of each session.
-3. **Mark phase status** in ROADMAP.md as work progresses (`[ ]` → `[~]` → `[x]`).
-4. **Never commit `.env`** or `terraform.tfvars`. Check `.gitignore`.
-5. **Pin MCP SDK version:** `mcp>=1.26,<2` (v2 is pre-alpha, breaking changes expected).
-6. **app/shared/ is a proper Python package** with `pyproject.toml` — install with `pip install`.
-7. **Test against real IMAP** in Phase 03+ (credentials from stakeholder, see OQ-005).
+## Development rules
+
+1. **Check `docs/IA/decisions.md` before an architectural change,** and
+   record new decisions there with the next `ADR` number.
+2. **Never commit real configuration or secrets:** `.env`, `accounts.json`,
+   `oauth_users.json`, `terraform.tfvars`, `vault.yml`,
+   `group_vars/all.yml`, private keys. Only the `.example` files are tracked.
+3. **Keep unfixed security weaknesses out of tracked files.** They go in
+   `docs/IA/security-pending.local.md`, which is gitignored.
+4. **Keep real names, domains and addresses out of tracked files,** including
+   examples in docstrings and tests.
+5. **Pin the MCP SDK:** `mcp>=1.26,<2`. Version 2 has breaking changes.
+6. **`app/shared/` is a Python package** with a `src/` layout. Changing it
+   means rebuilding both images.
+7. **Run both test suites** before finishing a code change.
+8. **Do not deploy unless asked.** A deploy acts on production and can
+   restart the MCP server.
+9. **When code tied to an `ADR`, a `D-xx` or a requirement ID changes,**
+   update the matching entry in `docs/IA/`.
 
 ## Commands
 
 ```bash
-# Local development (from repo root)
-cd app && docker compose up -d qdrant           # Start Qdrant only for testing
+# Local development
+cd app && docker compose up -d qdrant           # Qdrant only
 cd app && docker compose up -d --build          # Full stack
-cd app && docker compose logs -f indexer        # Watch indexer
-cd app && docker compose logs -f mcp_server     # Watch MCP server
+cd app && docker compose logs -f indexer        # Watch the indexer
+cd app && docker compose logs -f mcp_server     # Watch the MCP server
 
-# Testing
-cd app/shared && python -m pytest tests/        # Unit tests
-curl -H "Authorization: Bearer $MCP_API_KEY" http://localhost:8765/mcp  # Test auth
+# Tests, with uv (no system Python needed)
+cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
+  python -m pytest tests/
+cd app/mcp_server && uv run --no-project --python 3.12 \
+  --with-requirements requirements.txt --with ../shared --with pytest \
+  python -m pytest tests/
 
-# Deployment (manual — no CI/CD pipeline)
-./zz-tools/tf apply                              # Provision/update VM
-./zz-tools/ansible-playbook                      # Configure VM and deploy app
-ssh debian@<VM_IP> "cd /opt/imap-rag/app && docker compose ps"
+# OAuth helpers
+./zz-tools/hash-password                         # bcrypt hash for oauth_users.json
+MCP_DOMAIN=<domain> MCP_API_KEY=<key> ./zz-tools/test-oauth.sh   # checks a deployed server
+
+# Infrastructure and deployment (production)
+./zz-tools/tf plan                               # Terraform, via wrapper
+./zz-tools/ansible-playbook --syntax-check "$PWD/infra/ansible/playbook.yml"
+./zz-tools/ansible-playbook                      # Configure the VM and deploy
 ```
 
-## File Layout
+The wrappers in `zz-tools/` need `python3` or `uv`. The Ansible wrapper also
+needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
+
+## File layout
 
 ```
 .
-├── app/                              # Application code (runs in production)
-│   ├── docker-compose.yml
-│   ├── docker-compose.override.yml.example
-│   ├── .env.example
-│   ├── shared/                       # Python library (installed in both containers)
+├── app/                                # Application (runs in production)
+│   ├── docker-compose.yml              # qdrant, indexer, mcp_server, dozzle
+│   ├── .env.example, accounts.json.example, oauth_users.json.example
+│   ├── shared/                         # Python package used by both services
 │   │   ├── pyproject.toml
-│   │   ├── models.py, embeddings.py, imap_client.py, qdrant.py
+│   │   ├── src/shared/                 # models, embeddings, imap_client, qdrant
 │   │   └── tests/
-│   ├── indexer/                      # IMAP → Qdrant daemon
-│   │   ├── Dockerfile, main.py, requirements.txt
-│   │   └── state/
-│   └── mcp_server/                   # MCP HTTP server
-│       ├── Dockerfile, main.py, auth.py, tools.py, requirements.txt
-│
-├── infra/                            # Infrastructure (VM creation + config)
-│   ├── terraform/                    # Proxmox VM provisioning
-│   ├── ansible/                      # VM configuration (roles: base, docker, nginx, deploy)
-│   └── ssh/                          # Deploy key pair
-│
-├── zz-tools/                         # Repo-local scripts
-│   └── tf                            # Terraform wrapper (downloads binary)
-│
-├── zz-tools/ansible-playbook          # Ansible wrapper (downloads binary)
-├── .claude/.auto-planning/           # Agent planning docs
-│   ├── PROJECT.md, DECISIONS.md, REQUIREMENTS.md, ROADMAP.md
-│   ├── STATE.md, OPEN-QUESTIONS.md
-│   └── phases/                       # Per-phase plans (01–15)
+│   ├── indexer/                        # IMAP -> Qdrant daemon
+│   │   └── Dockerfile, main.py, requirements.txt
+│   └── mcp_server/                     # MCP HTTP server
+│       ├── main.py                     # FastMCP setup, tool registration
+│       ├── tools.py                    # search_emails, get_thread, get_recent_emails
+│       ├── auth.py                     # SharedSecretVerifier
+│       ├── oauth_provider.py           # OAuthProvider (dual auth)
+│       ├── oauth_store.py              # In-memory clients, codes, tokens
+│       ├── oauth_users.py              # Username and password check
+│       ├── login.py, templates/login.html
+│       └── tests/
+├── infra/
+│   ├── terraform/                      # Proxmox VM
+│   ├── ansible/                        # Roles: base, docker, nginx, deploy
+│   ├── proxmox-snippets/               # VM network config example
+│   └── ssh/                            # Public keys only
+├── zz-tools/                           # tf, ansible-playbook, devctl,
+│                                       # hash-password, test-oauth.sh
+├── docs/IA/                            # Decisions, requirements, notes, backlog
 ├── CLAUDE.md
 └── README.md
 ```
 
-<!-- GSD:project-start source:PROJECT.md -->
-## Project
+## Technology stack
 
-**pgvm-mcp-mailrag — OAuth Support**
+- **Python 3.12** in `python:3.12-slim` images. No lock files; versions are
+  ranges in `pyproject.toml` and `requirements.txt`.
+- **`mcp>=1.26,<2`:** FastMCP, Streamable HTTP, the OAuth authorization
+  server provider.
+- **`bcrypt>=4.1,<5`** and **`jinja2>=3.1,<4`:** OAuth users and the login
+  form.
+- **`openai>=1.30,<2`**, **`qdrant-client>=1.9,<2`**,
+  **`imap-tools>=1.7,<2`**, **`pydantic>=2.7,<3`:** in the shared package.
+- **Qdrant `v1.17.1`:** one collection `emails`, 1536 dimensions, cosine.
+  Keyword indexes on `account_id`, `from`, `thread_id`, `message_id`; a
+  datetime index on `date`; full-text indexes on `from`, `subject`, `to`.
+- **Infrastructure:** Terraform with `bpg/proxmox`, Ansible, Nginx with
+  Let's Encrypt, Debian 12, Docker Compose.
+- **Tests:** pytest. 46 tests in `app/shared/tests`, 76 in
+  `app/mcp_server/tests`.
 
-MCP server that gives AI assistants (Claude Desktop, ChatGPT) semantic search access to shared IMAP mailboxes for email drafting assistance. Currently supports shared-secret Bearer token auth for Claude Desktop; this milestone adds OAuth 2.1 so ChatGPT can connect too.
-
-**Core Value:** Both Claude Desktop and ChatGPT can securely search shared mailboxes via the same MCP server, with zero auth friction for operators.
-
-### Constraints
-
-- **MCP SDK**: Must use `mcp>=1.26,<2` (v2 is pre-alpha, breaking). OAuth via SDK's built-in `OAuthAuthorizationServerProvider`
-- **Coexistence**: Single `OAuthProvider` checks shared secret first, then OAuth store — FastMCP API limitation
-- **Template engine**: Jinja2 for login form — lightweight, no frontend build needed
-- **Token storage**: In-memory only — re-auth on container restart is acceptable
-- **Nginx**: Least-privilege — only open specific OAuth routes, preserve namespace control
-<!-- GSD:project-end -->
-
-<!-- GSD:stack-start source:codebase/STACK.md -->
-## Technology Stack
-
-## Languages
-- Python 3.12 - All application code (indexer, MCP server, shared library)
-- HCL (Terraform) - Infrastructure provisioning (`infra/terraform/`)
-- YAML (Ansible) - VM configuration and deployment (`infra/ansible/`)
-- Jinja2 - Ansible templates (`infra/ansible/roles/*/templates/`)
-## Runtime
-- Python 3.12 (via `python:3.12-slim` Docker image)
-- Docker containers in production (3 services + 1 log viewer)
-- pip (no lock file; deps pinned via version ranges in `pyproject.toml` and `requirements.txt`)
-- setuptools >= 68.0 as build backend for shared library
-## Frameworks
-- FastMCP (from `mcp>=1.26,<2`) - MCP protocol server with Streamable HTTP transport
-- Pydantic >= 2.7, < 3 - Data models and validation (`app/shared/src/shared/models.py`)
-- pytest >= 8.0 - Unit testing (dev dependency in `app/shared/pyproject.toml`)
-- Docker Compose - Multi-container orchestration (`app/docker-compose.yml`)
-- setuptools - Shared library packaging (`app/shared/pyproject.toml`)
-- Terraform >= 1.5 - Proxmox VM provisioning (`infra/terraform/main.tf`)
-- Ansible - VM configuration and app deployment (`infra/ansible/playbook.yml`)
-## Key Dependencies
-- `mcp>=1.26,<2` - MCP SDK providing FastMCP server, TokenVerifier auth, Streamable HTTP transport. Pinned below v2 (pre-alpha, breaking changes). Used in `app/mcp_server/`.
-- `openai>=1.30,<2` - OpenAI Python SDK for text-embedding-3-small embeddings. Used in `app/shared/src/shared/embeddings.py`.
-- `qdrant-client>=1.9,<2` - Qdrant vector database client. Used in `app/shared/src/shared/qdrant.py`.
-- `imap-tools>=1.7,<2` - IMAP protocol client for fetching emails. Used in `app/shared/src/shared/imap_client.py`.
-- `pydantic>=2.7,<3` - Data validation for AccountConfig, EmailRecord models. Used in `app/shared/src/shared/models.py`.
-- `qdrant/qdrant:v1.17.1` - Vector database Docker image (pinned version)
-- `amir20/dozzle:latest` - Log viewer Docker image (not pinned)
-- `bpg/proxmox ~> 0.98` - Terraform provider for Proxmox VE
-## Shared Library Architecture
-- `app/shared/src/shared/models.py` - Pydantic models: `AccountConfig`, `EmailRecord`, `compute_thread_id()`
-- `app/shared/src/shared/embeddings.py` - `EmbeddingClient` wrapping OpenAI API
-- `app/shared/src/shared/qdrant.py` - `QdrantEmailClient` wrapping qdrant-client
-- `app/shared/src/shared/imap_client.py` - `IMAPClient` wrapping imap-tools
-- `app/shared/pyproject.toml` - Package definition with all Python dependencies
 ## Configuration
-- `.env` file loaded by Docker Compose via `env_file: .env` directive
-- Template at `app/.env.example` with all required variables and defaults
-- IMAP account credentials stored separately in `app/accounts.json` (mounted read-only into containers)
-- Production secrets managed via Ansible Vault (`infra/ansible/vault.yml`)
-- `OPENAI_API_KEY` - OpenAI API key for embeddings
-- `QDRANT_HOST` - Qdrant hostname (default: `qdrant` on Docker network)
-- `QDRANT_PORT` - Qdrant port (default: `6333`)
-- `MCP_API_KEY` - Shared Bearer token for MCP auth
-- `MCP_SERVER_URL` - Public URL for MCP metadata endpoints
-- `MCP_SERVER_HOST` - Bind address (default: `0.0.0.0`)
-- `MCP_SERVER_PORT` - Listen port (default: `8765`)
-- `INDEXER_POLL_INTERVAL_SECONDS` - Poll cycle (default: `300`)
-- `INDEXER_LOOKBACK_DAYS` - Initial lookback window (default: `730`)
-- `INDEXER_BATCH_SIZE` - Emails per embedding batch (default: `50`)
-- `app/docker-compose.yml` - Service definitions (qdrant, indexer, mcp_server, dozzle)
-- `app/docker-compose.override.yml.example` - Dev overrides template
-- `app/indexer/Dockerfile` - Python 3.12-slim, installs shared + indexer deps
-- `app/mcp_server/Dockerfile` - Python 3.12-slim, installs shared + MCP deps
-## Platform Requirements
-- Docker and Docker Compose
-- Python 3.11+ (for running shared library tests locally)
-- No Node.js, no frontend build tools
-- Debian 12 VM on Proxmox VE (provisioned via Terraform)
-- Docker CE (installed via Ansible `docker` role)
-- Nginx reverse proxy with Let's Encrypt TLS (Ansible `nginx` role)
-- Deployment via `git pull` + `docker compose up -d --build` (Ansible `deploy` role)
-- No CI/CD pipeline; deployment is manual via `./zz-tools/ansible-playbook`
-## Vector Database Details
-- **Engine:** Qdrant v1.17.1
-- **Collection:** `emails` (single collection)
-- **Vector config:** 1536 dimensions, cosine distance
-- **Payload indexes:** `date` (datetime), `account_id` (keyword), `from` (keyword), `thread_id` (keyword), `message_id` (keyword)
-- **Full-text indexes:** `from`, `subject`, `to` (word tokenizer, min 2 chars, lowercase)
-- **Point IDs:** Deterministic UUID5 from Message-ID (`uuid.uuid5(uuid.NAMESPACE_URL, message_id)`)
-- **Persistence:** Docker named volume `qdrant_data`
-## Embedding Configuration
-- **Model:** `text-embedding-3-small` (OpenAI)
-- **Dimensions:** 1536
-- **Max body chars:** 6000 (truncated before embedding)
-- **Max batch size:** 100 (OpenAI API limit)
-- **Retry:** 3 attempts with exponential backoff
-- **Score threshold:** 0.3 for semantic search results
-<!-- GSD:stack-end -->
 
-<!-- GSD:conventions-start source:CONVENTIONS.md -->
+Environment variables, loaded from `app/.env` by Docker Compose:
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `OPENAI_API_KEY` | Embeddings | required |
+| `MCP_API_KEY` | Shared Bearer token for Claude Desktop | none |
+| `MCP_SERVER_URL` | Public URL, used in OAuth metadata and login redirects | required |
+| `MCP_SERVER_HOST`, `MCP_SERVER_PORT` | Bind address and port | `0.0.0.0`, `8765` |
+| `OAUTH_USERS_FILE` | Path of the OAuth users file | `/app/oauth_users.json` |
+| `QDRANT_HOST`, `QDRANT_PORT` | Qdrant connection | `qdrant`, `6333` in Compose |
+| `INDEXER_POLL_INTERVAL_SECONDS` | Poll cycle | `300` |
+| `INDEXER_LOOKBACK_DAYS` | Initial lookback | `730` |
+| `INDEXER_BATCH_SIZE` | Emails per embedding batch | `50` |
+
+`accounts.json` and `oauth_users.json` are mounted read-only and must exist
+before the stack starts. In production Ansible renders all three files from
+the vault.
+
 ## Conventions
 
-## Naming Patterns
-- Use `snake_case.py` for all Python modules: `imap_client.py`, `embeddings.py`, `models.py`
-- Test files: `test_<module>.py` matching the module under test
-- Entry points: `main.py` in each service directory (`app/indexer/main.py`, `app/mcp_server/main.py`)
-- Configuration: `pyproject.toml` for the shared package, `requirements.txt` for service-specific deps
-- Use `snake_case` for all functions and methods: `fetch_since()`, `embed_query()`, `compute_thread_id()`
-- Private/internal functions prefixed with underscore: `_build_embedding_input()`, `_safe_text()`, `_msg_to_record()`, `_process_batch()`
-- Module-level lazy singletons prefixed with underscore: `_qdrant`, `_embedder`, `_accounts` in `app/mcp_server/tools.py`
-- Getter functions for lazy singletons: `_get_qdrant()`, `_get_embedder()`, `_get_accounts()`
-- Use `snake_case` for local variables and parameters
-- Use `UPPER_SNAKE_CASE` for module-level constants: `DEFAULT_MODEL`, `VECTOR_DIMS`, `MAX_BATCH_SIZE`, `POLL_INTERVAL`
-- Type hints on all function signatures (parameters and return types)
-- Use `PascalCase`: `AccountConfig`, `EmailRecord`, `EmbeddingClient`, `QdrantEmailClient`, `IMAPClient`, `SharedSecretVerifier`
-- Classes wrap external SDK clients with a private `_client` attribute: `self._client = OpenAI(...)`, `self._client = QdrantClient(...)`
-- Pydantic models for data: `AccountConfig`, `EmailRecord` in `app/shared/src/shared/models.py`
-- Regular classes for service wrappers: `EmbeddingClient`, `QdrantEmailClient`, `IMAPClient`
-## Code Style
-- No explicit formatter config (no ruff, black, flake8, or prettier configs detected)
-- Consistent 4-space indentation throughout
-- Consistent use of double quotes for strings
-- Line length appears to be ~88-100 characters (no hard limit enforced)
-- Trailing commas used in multi-line function calls and dicts
-- No linter config files detected
-- Code uses `# noqa: E402` comments for necessary import-order violations in `app/mcp_server/main.py` (logging must be configured before other imports)
-- All function signatures include type hints for parameters and return values
-- Use `from __future__ import annotations` at top of every module for modern annotation syntax
-- Use `X | None` union syntax (not `Optional[X]`)
-- Use `list[str]` lowercase generic syntax (not `List[str]`)
-## Import Organization
-- Use `from X import Y` for specific names (preferred over `import X`)
-- Group imports by category with blank lines between groups
-- Alphabetical order within groups is loosely followed
-- None. The shared package is installed as `shared` via pip, so imports use `from shared.models import ...`
-- MCP server imports local modules directly: `from auth import SharedSecretVerifier`, `from tools import search_emails`
-## Error Handling
-## Logging
-- Each module creates a module-level logger: `log = logging.getLogger(__name__)`
-- Entry points (`main.py` files) use named loggers: `log = logging.getLogger("indexer")`, `log = logging.getLogger("mcp_server")`
-- `logging.basicConfig()` called in entry points only, with format: `"%(asctime)s [%(levelname)s] %(name)s: %(message)s"`, output to `sys.stdout`
-- `log.info()` for normal operations: connections, upserts, cycle starts
-- `log.warning()` for recoverable issues: reconnects, API retries
-- `log.error()` for configuration problems: missing accounts file
-- `log.exception()` for unexpected failures (auto-includes traceback)
-- `log.debug()` sparingly: skipped messages without Message-ID
-- Use `%s`-style formatting (not f-strings) in log calls for lazy evaluation:
-- Log at `info` when connecting, starting cycles, completing operations with counts
-- Log at `warning` when retrying or recovering from errors
-- Log at `exception` when catching unexpected errors in daemon loops
-- Include structured context: `account=`, `fetched=`, `new=`, `skipped=`
-## Comments
-- Every `.py` file starts with a triple-quoted module docstring describing the file's purpose
-- Format: `"""Module purpose — brief description."""`
-- Examples:
-- One-line class docstrings: `"""Configuration for a single IMAP account."""`
-- Google-style with Args/Returns sections for public API functions (see `app/mcp_server/tools.py`):
-- One-line docstrings for simpler methods: `"""Embed a single email record."""`
-- MCP tool functions have detailed docstrings (they serve as tool descriptions for Claude Desktop)
-- Reference ADR decisions: `# per ADR-009`, `# ADR-008`, `# ADR-012`
-- Explain non-obvious behavior: `# Rename from_ -> from for Qdrant storage`
-- `# TODO:` marks for unfinished work (see `app/indexer/main.py:167`)
-## Function Design
-- Functions are compact, typically 5-30 lines
-- Largest functions are ~50 lines (e.g., `fetch_thread` in `app/shared/src/shared/imap_client.py`)
-- Use keyword arguments with defaults for optional parameters
-- Use `X | None = None` for optional filter parameters
-- Consistent parameter ordering: required first, optional filters, then limit/config
-- Return concrete types, not abstract: `list[dict]`, `list[float]`, `list[EmailRecord]`
-- Use `X | None` return types for functions that may fail gracefully
-- Use `tuple[int, int]` for multi-value returns (e.g., `_process_batch` returns `(new, skipped)`)
-## Module Design
-- `app/shared/src/shared/__init__.py` contains only a module docstring (no re-exports)
-- Consumers import directly from submodules: `from shared.models import EmailRecord`
-- Not used. Each module is imported individually.
-- Module-level `_variable: Type | None = None` with `_get_variable() -> Type` lazy initializer (see `app/mcp_server/tools.py`)
-- All config comes from environment variables via `os.environ[]` (required) or `os.getenv("KEY", "default")` (optional)
-- IMAP accounts loaded from JSON file at `/app/accounts.json`
-- Constants defined as module-level `UPPER_SNAKE_CASE` variables
-<!-- GSD:conventions-end -->
+- **Modules:** `snake_case.py`, each starting with a one-line module
+  docstring. Entry points are `main.py`. Tests are `test_<module>.py`.
+- **Names:** `snake_case` functions and variables, `PascalCase` classes,
+  `UPPER_SNAKE_CASE` module constants, a leading underscore for internals.
+- **Types:** hints on every signature. `from __future__ import annotations`
+  at the top of each module. `X | None`, `list[str]`.
+- **Style:** four spaces, double quotes, trailing commas in multi-line calls,
+  lines of about 88 to 100 characters. No formatter or linter is configured.
+- **Imports:** `from x import y`, grouped by origin. The shared package is
+  imported as `shared`; the MCP server imports its own modules directly
+  (`from auth import SharedSecretVerifier`).
+- **Wrappers:** classes that wrap an external client keep it in a private
+  attribute. Pydantic models hold data.
+- **Singletons:** `tools.py` creates its clients lazily through `_get_*()`
+  functions. `main.py` creates the OAuth store, users and provider at module
+  level.
+- **Logging:** `log = logging.getLogger(__name__)` per module; named loggers
+  and `basicConfig` only in entry points. `%s` formatting, never f-strings.
+  `info` for normal operation, `warning` for recoverable problems,
+  `exception` for unexpected failures in daemon loops.
+- **Docstrings:** one line for simple functions, Google style with `Args`
+  and `Returns` for public ones. MCP tool docstrings are shown to the
+  assistant as tool descriptions, so they are written for it.
+- **Comments:** cite the decision or requirement a line implements
+  (`# per ADR-009`, `# D-07`, `# PROV-03`).
+- **Functions:** short, required parameters first, then optional filters,
+  then limits. Return concrete types.
+- **Errors:** MCP tools return `[{"error": "..."}]` instead of raising.
 
-<!-- GSD:architecture-start source:ARCHITECTURE.md -->
 ## Architecture
 
-## Pattern Overview
-- Daemon + request/response split: indexer runs continuously, MCP server handles on-demand queries
-- Shared Python library (`app/shared/`) installed as a pip package in both containers
-- Vector-based RAG: emails are embedded with OpenAI `text-embedding-3-small` (1536 dims) and stored in Qdrant for cosine similarity search
-- Hybrid search: combines semantic vector search with full-text metadata search
-- Thread reconstruction via JWZ-style algorithm using `References[0]` / `In-Reply-To` headers
-- Multi-account: supports multiple IMAP mailboxes configured via `accounts.json`
-## Layers
-- Purpose: Common models, clients, and utilities used by both indexer and MCP server
-- Location: `app/shared/src/shared/`
-- Contains: Pydantic models (`models.py`), IMAP client (`imap_client.py`), Qdrant client (`qdrant.py`), OpenAI embeddings client (`embeddings.py`)
-- Depends on: `pydantic`, `openai`, `qdrant-client`, `imap-tools`
-- Used by: `app/indexer/main.py`, `app/mcp_server/tools.py`
-- Installed via: `pip install /tmp/shared/` in each Dockerfile
-- Purpose: Continuously polls IMAP servers, embeds new emails, upserts into Qdrant
-- Location: `app/indexer/main.py`
-- Contains: Daemon loop, batch processing, state management, reconciliation
-- Depends on: `shared.models`, `shared.imap_client`, `shared.embeddings`, `shared.qdrant`
-- Used by: Nothing (standalone daemon)
-- Purpose: Exposes email search tools to AI assistants via MCP Streamable HTTP protocol
-- Location: `app/mcp_server/main.py`, `app/mcp_server/tools.py`, `app/mcp_server/auth.py`
-- Contains: FastMCP server setup, tool definitions, auth verification, query logic
-- Depends on: `shared.models`, `shared.imap_client`, `shared.embeddings`, `shared.qdrant`, `mcp` SDK
-- Used by: Claude Desktop, ChatGPT (via MCP protocol)
-- Purpose: VM provisioning (Terraform) and configuration (Ansible)
-- Location: `infra/terraform/`, `infra/ansible/`
-- Contains: Proxmox VM definition, Ansible roles for base setup, Docker, nginx, deployment
-- Depends on: Proxmox API, GitHub (deploy key)
-- Used by: Operators running `zz-tools/tf` and `zz-tools/ansible-playbook`
-## Data Flow
-- Indexer state: JSON files in `app/indexer/state/` (Docker volume `indexer_state`), one per account, containing `last_indexed` ISO timestamp
-- Qdrant data: Docker volume `qdrant_data`, persistent across restarts
-- No application database; Qdrant is the sole data store
-- Module-level singletons in `tools.py` (`_qdrant`, `_embedder`, `_accounts`) initialized on first use
-## Key Abstractions
-- Purpose: Pydantic model representing an IMAP account configuration
-- Fields: `id`, `host`, `port`, `user`, `password` (SecretStr), `mailboxes`
-- Loaded from `accounts.json` at startup by both indexer and MCP server
-- Purpose: Pydantic model representing a parsed email with metadata and body
-- Key fields: `message_id`, `uid`, `account_id`, `date`, `subject`, `from_`, `to`, `cc`, `thread_id`, `body_plain`, `body_preview`
-- `to_qdrant_payload()` converts to dict for Qdrant storage (renames `from_` to `from`, excludes `body_plain`)
-- `compute_body_preview()` auto-generates 500-char preview from `body_plain`
-- Purpose: Wraps all Qdrant operations: collection management, upserts, search, thread lookups
-- Pattern: Stateful client initialized with host/port, lazy collection creation via `ensure_collection()`
-- Key method: `point_id()` generates deterministic UUID5 from `message_id` (ensures idempotent upserts)
-- Purpose: Wraps OpenAI embeddings API with retry logic and batch splitting
-- Pattern: Builds structured embedding input from email metadata + cleaned body (max 6000 chars)
-- Purpose: Wraps `imap-tools` for fetching emails and threads from Dovecot/IMAP servers
-- Pattern: Connect/disconnect lifecycle, auto-reconnect on connection errors, streaming iterator for `fetch_since()`
-## Entry Points
-- Location: `app/indexer/main.py:main()`
-- Triggers: Container start (`CMD ["python", "main.py"]`)
-- Responsibilities: Load accounts, init clients, run infinite indexing loop
-- Location: `app/mcp_server/main.py` (bottom-level `if __name__ == "__main__"`)
-- Triggers: Container start (`CMD ["python", "main.py"]`)
-- Responsibilities: Configure FastMCP with auth, register tools, start Streamable HTTP server on port 8765
-- `tool_search_emails`: Hybrid semantic + metadata search across indexed emails
-- `tool_get_thread`: Retrieve full email thread with body text (live IMAP + Qdrant fallback)
-- `tool_get_recent_emails`: Recent emails by date (Qdrant scroll with date filter)
-## Error Handling
-- Indexer catches exceptions per-account in the main loop, logs with `log.exception()`, continues to next account
-- Fatal indexer errors sleep 60s then exit (container restart policy handles recovery)
-- IMAP client auto-reconnects once on `ConnectionError`/`OSError`/`socket.timeout`
-- OpenAI embeddings client retries up to 3 times with exponential backoff (2^attempt seconds)
-- MCP tools return `[{"error": "..."}]` dicts on failure (e.g., unknown account_id, thread not found)
-- Qdrant index creation silently catches `UnexpectedResponse` for idempotent index creation
-## Cross-Cutting Concerns
-## Deployment Architecture
-- Single Proxmox VM provisioned via Terraform (`infra/terraform/main.tf`)
-- Debian 12 cloud image, configured via cloud-init
-- VM configured via Ansible playbook with 4 roles: `base`, `docker`, `nginx`, `deploy`
-```
-```
-- `qdrant`: Qdrant v1.17.1 vector database, data in Docker volume
-- `indexer`: Python 3.12, depends on qdrant (healthcheck), connects to external IMAP servers
-- `mcp_server`: Python 3.12, depends on qdrant (healthcheck), exposed on 127.0.0.1:8765
-- `dozzle`: Log viewer UI on port 8080 (reads Docker socket)
-<!-- GSD:architecture-end -->
+### Services
 
-<!-- GSD:workflow-start source:GSD defaults -->
-## GSD Workflow Enforcement
+| Service | Role | Exposure |
+|---------|------|----------|
+| `qdrant` | Vector database, data in the `qdrant_data` volume | `127.0.0.1:6333` |
+| `indexer` | Polls IMAP, embeds new email, upserts into Qdrant | none |
+| `mcp_server` | MCP tools and OAuth endpoints | `127.0.0.1:8765` |
+| `dozzle` | Log viewer | `127.0.0.1:8080` |
 
-Before using Edit, Write, or other file-changing tools, start work through a GSD command so planning artifacts and execution context stay in sync.
+Nginx runs on the VM outside Docker and is the only public entry point. It
+proxies `/mcp`, `/.well-known/`, `/authorize`, `/token`, `/register`,
+`/revoke` and `/login`, and drops everything else.
 
-Use these entry points:
-- `/gsd:quick` for small fixes, doc updates, and ad-hoc tasks
-- `/gsd:debug` for investigation and bug fixing
-- `/gsd:execute-phase` for planned phase work
+### Indexing
 
-Do not make direct repo edits outside a GSD workflow unless the user explicitly asks to bypass it.
-<!-- GSD:workflow-end -->
+Per account and per configured mailbox: read the last-indexed timestamp from
+the state file, fetch email since then, skip what is already in Qdrant, embed
+in batches, upsert, save the timestamp taken at the start of the cycle. The
+loop sleeps and repeats. A failing account is logged and skipped until the
+next cycle. State files live in the `indexer_state` volume.
 
-<!-- GSD:profile-start -->
-## Developer Profile
+### Tools
 
-> Profile not yet configured. Run `/gsd:profile-user` to generate your developer profile.
-> This section is managed by `generate-claude-profile` -- do not edit manually.
-<!-- GSD:profile-end -->
+- `tool_search_emails`: hybrid search across indexed email.
+- `tool_get_thread`: a full thread with bodies, fetched live from IMAP.
+- `tool_get_recent_emails`: recent email by date, from Qdrant.
+
+Bodies are never stored in Qdrant, only a 500-character preview.
+
+### Authentication
+
+Every request to `/mcp` carries a Bearer token. `OAuthProvider.load_access_token()`
+accepts it if it equals `MCP_API_KEY`, or if it is a live OAuth access token.
+
+The OAuth flow for ChatGPT: the client registers itself at `/register`; the
+SDK validates `/authorize` and calls `OAuthProvider.authorize()`, which
+redirects to `/login` with the OAuth parameters in the query string; the
+login handler checks the password and redirects back with an authorization
+code; the SDK verifies PKCE at `/token` and the provider issues the tokens.
+The SDK serves every endpoint except `/login`.
+
+### Deployment
+
+Terraform creates the VM. Ansible configures it with four roles (`base`,
+`docker`, `nginx`, `deploy`); the deploy role pulls the repository, renders
+the configuration from the vault and runs `docker compose up -d --build`.
