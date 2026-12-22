@@ -85,7 +85,8 @@ only for the message that started the thread.
   nothing reads. The log level is fixed at INFO.
 - `infra/terraform/variables.tf`: `vm_gateway` and `dns_servers` are declared
   and never used.
-- `zz-tools/devctl`: the info panel describes the system before OAuth.
+- `zz-tools/devctl`: the architecture diagram in the info panel describes
+  the system before OAuth.
 
 ## Verification that was never done, or left no record
 

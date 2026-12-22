@@ -324,7 +324,7 @@ action_info_decisions() {
 ╠══════════════════════════════════════════════════════════════╣
 ║                                                              ║
 ║  Transport:    MCP Streamable HTTP (not SSE, deprecated)     ║
-║  Auth:         Shared Bearer token via TokenVerifier          ║
+║  Auth:         Shared Bearer token + OAuth 2.1, one provider ║
 ║  Embeddings:   OpenAI text-embedding-3-small, 1536 dims      ║
 ║  Score:        Cosine similarity, threshold 0.3               ║
 ║  Thread ID:    References[0] → In-Reply-To → self (JWZ)     ║
@@ -338,7 +338,7 @@ action_info_decisions() {
 ║  Logs:         Docker json-file, 50MB × 3 files, + Dozzle   ║
 ║                                                              ║
 ╠══════════════════════════════════════════════════════════════╣
-║  Full decision log: .claude/.auto-planning/DECISIONS.md      ║
+║  Full decision log: docs/IA/decisions.md                     ║
 ╚══════════════════════════════════════════════════════════════╝
 DECISIONS
 }

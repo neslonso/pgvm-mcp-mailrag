@@ -228,6 +228,9 @@ infra/
     group_vars/all.yml.example    # Template for non-secret config
   ssh/                            # Deploy key pair (only .pub tracked)
 
+docs/
+  IA/                             # Decisions, requirement IDs, technical notes, backlog
+
 zz-tools/
   devctl                          # TUI for all operations
   tf                              # Terraform wrapper
