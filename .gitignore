@@ -58,3 +58,6 @@ Thumbs.db
 
 # Local tools (downloaded binaries)
 zz-tools/.cache/
+
+# AI notes that must stay private (unfixed security weaknesses, deployment state)
+docs/IA/*.local.md
