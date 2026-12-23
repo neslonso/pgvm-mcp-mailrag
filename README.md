@@ -166,7 +166,7 @@ Requires Docker and Docker Compose.
 ```bash
 cp app/.env.example             app/.env
 cp app/accounts.json.example    app/accounts.json
-cp app/oauth_users.json.example app/oauth_users.json    # Only needed for OAuth testing
+cp app/oauth_users.json.example app/oauth_users.json    # Required even without OAuth: the stack mounts it
 ```
 
 Edit each file with real values, then:

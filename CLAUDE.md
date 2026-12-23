@@ -163,15 +163,28 @@ Environment variables, loaded from `app/.env` by Docker Compose:
 | `INDEXER_POLL_INTERVAL_SECONDS` | Poll cycle | `300` |
 | `INDEXER_LOOKBACK_DAYS` | Initial lookback | `730` |
 | `INDEXER_BATCH_SIZE` | Emails per embedding batch | `50` |
+| `INDEXER_STATE_DIR` | Directory of the indexer's state files | `/app/state` |
 
 `accounts.json` and `oauth_users.json` are mounted read-only and must exist
 before the stack starts. In production Ansible renders all three files from
 the vault.
 
+A new environment variable goes in `app/.env.example` and in
+`infra/ansible/roles/deploy/templates/env.j2`. The production `.env` is
+rendered only from that template.
+
 ## Conventions
 
 - **Modules:** `snake_case.py`, each starting with a one-line module
   docstring. Entry points are `main.py`. Tests are `test_<module>.py`.
+- **Adding things:** a new MCP tool is implemented in `tools.py` and
+  registered through a wrapper in `main.py`. A new payload index goes in
+  `ensure_collection()`, which only the indexer calls.
+- **Tests:** grouped in `Test<Unit>` classes with `test_<behaviour>` methods.
+  `app/shared/tests` builds data with `_make_<type>(**overrides)` helpers;
+  `app/mcp_server/tests` uses fixtures from `conftest.py`. Mock external
+  clients where they are imported; never mock Pydantic models or pure
+  helpers. There is no pytest configuration and no coverage target.
 - **Names:** `snake_case` functions and variables, `PascalCase` classes,
   `UPPER_SNAKE_CASE` module constants, a leading underscore for internals.
 - **Types:** hints on every signature. `from __future__ import annotations`
@@ -188,8 +201,13 @@ the vault.
   level.
 - **Logging:** `log = logging.getLogger(__name__)` per module; named loggers
   and `basicConfig` only in entry points. `%s` formatting, never f-strings.
-  `info` for normal operation, `warning` for recoverable problems,
-  `exception` for unexpected failures in daemon loops.
+  `info` for normal operation, `warning` for recoverable problems, `error`
+  for configuration problems, `exception` for unexpected failures in daemon
+  loops. Messages carry `key=value` context (`account=`, `fetched=`). In
+  `mcp_server/main.py` logging is configured before the other imports, which
+  is why they carry `# noqa: E402`.
+- **Settings:** required ones are read with `os.environ[...]`, optional ones
+  with `os.getenv(..., default)`.
 - **Docstrings:** one line for simple functions, Google style with `Args`
   and `Returns` for public ones. MCP tool docstrings are shown to the
   assistant as tool descriptions, so they are written for it.
@@ -198,6 +216,8 @@ the vault.
 - **Functions:** short, required parameters first, then optional filters,
   then limits. Return concrete types.
 - **Errors:** MCP tools return `[{"error": "..."}]` instead of raising.
+  Parse failures log and return `None`; OpenAI calls retry with exponential
+  backoff (Qdrant calls do not); index creation ignores "already exists".
 
 ## Architecture
 

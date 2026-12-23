@@ -79,7 +79,7 @@ verified" means it needs a live deployment to check.
 | NFR-SEC-05 | Unattended security upgrades | Met |
 | NFR-PERF-01 | Semantic search answers in under 2 seconds | Not verified |
 | NFR-PERF-02 | Thread retrieval answers in under 5 seconds | Not verified |
-| NFR-PERF-03 | IMAP timeouts: 30 s to connect, 60 s per operation | Met (ADR-016) |
+| NFR-PERF-03 | IMAP timeouts: 30 s to connect, 60 s per operation | Partial. 30 s applies to the whole connection; the 60 s value never takes effect (ADR-016) |
 | NFR-REL-01 | The indexer survives IMAP connection errors | Met: the account is skipped and retried next cycle |
 | NFR-REL-02 | OpenAI errors: exponential backoff, 3 retries | Partial: 3 attempts in total, not 3 retries |
 | NFR-REL-03 | Qdrant errors: exponential backoff, 3 retries, then abort the cycle | Not met. Qdrant calls are not retried |
@@ -123,17 +123,17 @@ status below is the real one.
 | PROV-05 | `exchange_authorization_code()` returns access and refresh tokens | Met |
 | PROV-06 | `exchange_refresh_token()` rotates tokens | Partial, same defect as PROV-01. The `resource` value is also dropped on refresh |
 | PROV-07 | `revoke_token()` removes both tokens of a pair | Met |
-| PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider |
+| PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider. No test uses a `resource` value |
 
 ### LOGIN: login flow (`login.py`, `templates/login.html`)
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| LOGIN-01 | Login form at `/login`, a Jinja2 template with username and password | Met |
+| LOGIN-01 | Login form at `/login`, a Jinja2 template with username and password | Met. Never looked at in a browser on record |
 | LOGIN-02 | The form shows the client name and requested scopes | Met |
-| LOGIN-03 | Inline error on failed authentication | Met |
+| LOGIN-03 | Inline error on failed authentication | Met in tests. Not checked in a browser |
 | LOGIN-04 | On success, create a code and redirect with `code` and `state` | Met |
-| LOGIN-05 | OAuth parameters survive the form submission | Met |
+| LOGIN-05 | OAuth parameters survive the form submission | Met by reading the code. The tests cover five of the seven parameters; see [backlog.md](backlog.md#test-gaps) |
 
 ### WIRE: FastMCP integration (`main.py`)
 
@@ -142,7 +142,7 @@ status below is the real one.
 | WIRE-01 | Pass `OAuthProvider` as `auth_server_provider` | Met |
 | WIRE-02 | Client registration enabled with `valid_scopes=["read"]` | Met |
 | WIRE-03 | The SDK generates both metadata endpoints | Met. Both answered 200 in production on 2026-12-21 |
-| WIRE-04 | The shared secret keeps working for Claude Desktop | Met. Checked in production on 2026-12-21 with the test script |
+| WIRE-04 | The shared secret keeps working for Claude Desktop | Met for the token: checked in production on 2026-12-21 with the test script, which uses curl. A real Claude Desktop has no recorded run since the switch |
 
 ### DOCK: Docker and configuration
 
@@ -157,9 +157,13 @@ status below is the real one.
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| NGINX-01 to 04 | Proxy `/authorize`, `/token`, `/register`, `/revoke` | Met |
-| NGINX-05, 06 | Proxy both `/.well-known/` metadata endpoints | Met |
-| NGINX-07 | Proxy `/login` | Met |
+| NGINX-01 | Proxy `/authorize` | In the template. No recorded request through Nginx |
+| NGINX-02 | Proxy `/token` | In the template. No recorded request through Nginx |
+| NGINX-03 | Proxy `/register` | Met. Answered 201 in production on 2026-12-21 |
+| NGINX-04 | Proxy `/revoke` | In the template. No recorded request through Nginx |
+| NGINX-05 | Proxy the authorization-server metadata | Met. Answered 200 in production on 2026-12-21 |
+| NGINX-06 | Proxy the protected-resource metadata | Met. Answered 200 in production on 2026-12-21 |
+| NGINX-07 | Proxy `/login` | In the template. No recorded request through Nginx |
 | NGINX-08 | Pass CORS and `WWW-Authenticate` headers through untouched | No directive strips them. Not verified against live responses |
 
 ### TEST: testing
@@ -176,7 +180,7 @@ status below is the real one.
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| HARD-02 | Token lifetimes configurable by environment variable | Not built |
+| HARD-02 | Token lifetimes configurable by environment variable | Not built. The names proposed were `OAUTH_ACCESS_TOKEN_TTL` and `OAUTH_REFRESH_TOKEN_TTL` |
 | HARD-04 | Structured logging of OAuth events | Partial: plain log lines for some events |
 
 `HARD-01` and `HARD-03` are tracked in the private security notes.

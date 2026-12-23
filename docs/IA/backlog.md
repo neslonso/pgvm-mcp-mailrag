@@ -4,8 +4,8 @@ What is known to be wrong, unfinished or never checked. Remove an item when
 it is fixed. Unfixed security weaknesses are not listed here; see
 [README.md](README.md#keeping-it-useful).
 
-Each item was confirmed by reading the code on 2026-12-22 unless it says
-otherwise.
+Each item was confirmed by reading the code on 2026-12-22, or on 2026-12-23
+for the items added in the second review, unless it says otherwise.
 
 ## Known defects
 
@@ -15,13 +15,21 @@ otherwise.
 The SDK's token handler calls it with a third argument, the requested scopes.
 Confirmed against SDK 1.26, 1.27 and 1.30.
 
-- **Expected effect:** every refresh fails with a `TypeError`, so a ChatGPT
-  session ends when its access token expires after one hour. Not reproduced
-  against the live server.
+- **Effect:** every refresh fails, so a ChatGPT session ends when its access
+  token expires after one hour. Reproduced in-process on 2026-12-23 with SDK
+  1.26.0 and 1.30.0: `/token` with `grant_type=refresh_token` raises
+  `TypeError: exchange_refresh_token() takes 3 positional arguments but 4 were
+  given` and answers 500. Not tried against the live server.
 - **Why the tests pass:** they call the method directly with two arguments.
   Nothing exercises `/token` with `grant_type=refresh_token`.
+- **Where it came from:** the two-argument signature was copied from the
+  plan's summary of the SDK interface, which was marked as verified. The
+  requirement was then ticked by counting the provider's methods, and the
+  planned test of conformance with the protocol was never written.
 - **Fix:** accept `scopes: list[str]`, and add a test that goes through the
-  SDK's handler.
+  SDK's handler. `mcp.streamable_http_app()` with a test client makes that
+  possible without a deployment; see
+  [technical-notes.md](technical-notes.md#testing-the-sdk-integration).
 
 ### The vault example defines OAuth users in the wrong shape
 
@@ -63,8 +71,15 @@ only for the message that started the thread.
 
 - **`resource` is dropped on refresh.** The value is stored with the
   authorization code and the first access token, but not passed to the tokens
-  issued by a refresh. No effect with the current SDK, which does not enforce
-  it.
+  issued by a refresh. The store's refresh-token method has no `resource`
+  parameter because SDK 1.26's `RefreshToken` has no such field, so the fix
+  needs a change in the store, and either SDK 1.30 or a side map. No effect
+  while the SDK does not enforce the value; that changes with
+  `validate_token_resource`, see
+  [technical-notes.md](technical-notes.md#rules-the-code-depends-on).
+- **The 60 s IMAP operation timeout is never applied.** The connection keeps
+  the 30 s it was opened with, and `get_thread` has no overall deadline. See
+  [technical-notes.md](technical-notes.md#imap).
 - **A users file that is not valid UTF-8 crashes the login request.**
   `OAuthUsers` catches JSON and OS errors, not `UnicodeDecodeError`.
 - **Messages that fail to parse are skipped for good.** The cursor advances
@@ -78,11 +93,21 @@ only for the message that started the thread.
 
 - `app/indexer/main.py`: a docstring and a log message mention environment
   variables for accounts that are not read (ADR-024).
-- `app/mcp_server/oauth_provider.py`: three comments call implemented methods
-  "stubs for Plan 02".
-- `.gitignore`: `app/.env.prod` is listed, but no such file is used.
+- `app/mcp_server/oauth_provider.py`: two comments call implemented methods
+  "stubs for Plan 02", and a third describes the token-pair map as one-way.
+- `app/mcp_server/tests/test_oauth_flow.py`: passes
+  `code_challenge_method="S256"` to SDK models that have no such field; it is
+  ignored.
+- `app/indexer/requirements.txt` and `app/mcp_server/requirements.txt`: the
+  first line says the shared package is installed from `/app/shared/`. The
+  Dockerfiles install it from `/tmp/shared/`.
+- `.gitignore`: `app/.env.prod` and `app/accounts.prod.json` are listed, but
+  no such files are used. They date from before ADR-026, when the production
+  configuration was a pair of local files.
 - `app/docker-compose.override.yml.example`: sets `LOG_LEVEL=DEBUG`, which
-  nothing reads. The log level is fixed at INFO.
+  nothing reads. The log level is fixed at INFO. It also publishes ports 6333
+  and 8765 on top of the base file's loopback bindings; Compose merges port
+  lists, so this may fail with a port conflict. Never tried.
 - `infra/terraform/variables.tf`: `vm_gateway` and `dns_servers` are declared
   and never used.
 - `zz-tools/devctl`: the architecture diagram in the info panel describes
@@ -101,20 +126,48 @@ only for the message that started the thread.
 
 ### Still unchecked
 
-- Logging in through the form in a browser.
+Against the deployed server:
+
+- A real Claude Desktop connecting with the shared token and calling a tool
+  since the switch to OAuth. The check on record is a curl session, and the
+  server now advertises OAuth metadata. How the client is configured is in
+  [technical-notes.md](technical-notes.md#connecting-clients).
+- Logging in through the form in a browser, including a failed login: the
+  URL should end at `/login?error=...`, the browser should not offer to
+  resubmit, and the error banner should be readable.
 - Exchanging the authorization code for tokens at `/token`.
 - Calling `/mcp` with an OAuth access token.
-- Refreshing a token (expected to fail, see above).
-- Connecting from ChatGPT itself and running a search.
+- Refreshing a token (fails, see above).
+- Revoking a token at `/revoke`. Nothing has ever called that route over
+  HTTP; the script has no step for it.
+- Connecting from ChatGPT itself and running a search. Unknowns that only
+  this can settle: whether it registers with `token_endpoint_auth_method:
+  none` and then misses a `client_secret`, whether it needs `scopes_supported`
+  in the protected-resource metadata, and whether it sends `scope`.
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
 - That a 401 makes ChatGPT start the flow again after a restart.
+
+On real data:
+
+- Hybrid search (ADR-027) has no recorded acceptance run. The checks planned
+  were: a query with only a surname returns email from or to that contact;
+  the sender filter matches part of an address; a query about content still
+  works; previews are not empty. Three Qdrant behaviours were marked "verify"
+  and have no result: full-text matching on the list-valued `to` field, a
+  `should` clause combined with `must` not returning everything, and how
+  addresses are tokenized.
+- Whether the mail server supports `SEARCH HEADER References`, which the
+  thread lookup depends on. If it does not, every thread goes through the
+  fallback, which is defective for replies (see above).
 
 ### Multi-operator validation (planned, never run)
 
 - Two operators configure Claude Desktop with the shared token and each runs
   the three tools.
-- Both search at the same moment; check the server log for interference.
+- Both search at the same moment. The plan expected to look for
+  interference; since tool calls run one at a time in the server, what this
+  would show is the second request waiting for the first.
 - Three or more simultaneous `get_thread` calls on one mailbox, to find the
   practical connection limit (see [technical-notes.md](technical-notes.md#imap)).
 - A full drafting session: describe the email, let the assistant search and
@@ -123,7 +176,9 @@ only for the message that started the thread.
 ### Performance targets
 
 The targets of under 2 seconds for a search and under 5 for a thread were
-never measured.
+never measured. The only figures are estimates from the code review of April
+2026: embedding the query adds roughly 200 to 500 ms to each search, and the
+IMAP TLS handshake and login cost roughly 1 to 3 s for each `get_thread`.
 
 ## Open question
 
@@ -137,7 +192,9 @@ suggestion when the question was raised.
 | Area | Issue | Direction |
 |------|-------|-----------|
 | MCP tools | Clients are lazy module-level globals in `tools.py`; hard to test in isolation | Use FastMCP's lifespan or inject them |
-| Configuration | `/app/accounts.json` is hard-coded in the indexer and the tools | Read the path from an environment variable, as `OAUTH_USERS_FILE` does |
+| MCP tools | The tools are sync functions and block the event loop, so one slow call delays every request | Make them async, or run the blocking work in a thread |
+| Configuration | `/app/accounts.json` is hard-coded in the indexer and the tools, so neither runs outside Docker unless that path exists | Read the path from an environment variable, as `OAUTH_USERS_FILE` does |
+| Configuration | The server does not check at start-up that `oauth_users.json` is a file; the failure appears at the first login | Check at start-up and log clearly |
 | Search | Every search calls the OpenAI API to embed the query | Cache recent query embeddings |
 | Threads | Every `get_thread` opens a new IMAP connection | Pool or keep connections (`FI-06`) |
 | Indexer | The duplicate check scrolls with a filter | Retrieve by point ID, which is derived from the Message-ID |
@@ -147,26 +204,46 @@ suggestion when the question was raised.
 | Indexer | `SIGTERM` can interrupt a batch | Handle the signal and finish the batch |
 | Indexer | Qdrant calls are not retried (`NFR-REL-03`) | Backoff, then abort the cycle |
 | IMAP client | `socket.setdefaulttimeout` is process-wide | Per-connection timeouts |
-| Data | One Qdrant instance, no backup | Snapshot the volume |
+| IMAP client | `clean_body()` is a pure function that lives in the IMAP module; the embeddings module imports it from there | Move it to a utilities module |
+| Data | One Qdrant instance, no backup | Snapshot the volume. For scale, Qdrant's cluster mode or its hosted service |
 | Dependencies | No lock files; image builds resolve versions at build time | Generate lock files |
 | Dependencies | `dozzle:latest` is not pinned | Pin a version |
-| Dependencies | Test dependencies of `app/mcp_server/tests` are declared nowhere | Add a dev requirements file |
-| Dependencies | `imap-tools` has a single maintainer; `mcp` is pinned below 2 | Watch both |
-| Operations | No lightweight health endpoint; the deploy check sends a full `initialize` | Add one with `custom_route()` |
+| Dependencies | Test dependencies of `app/mcp_server/tests` (`anyio`, `httpx`) are declared nowhere | Add a dev requirements file |
+| Dependencies | `starlette`, `pydantic` and `python-multipart` are used directly but only installed through `mcp` | Declare them |
+| Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; builds install the newest 1.x anyway | Check and raise the floor if needed |
+| Dependencies | `imap-tools` has a single maintainer; `mcp` is pinned below 2 | Watch both. Without `imap-tools` the fallback is `imaplib` with hand-written parsing, a large job |
+| Operations | No health endpoint that checks dependencies. The deploy check sends an `initialize`, which touches neither Qdrant nor IMAP, and the last step only prints `docker compose ps` | Add one with `custom_route()` that checks Qdrant; fail the play on a container that is not running |
+| Operations | An unknown access token is rejected without a log line, so 401s after a restart are hard to tell apart | Log it, mentioning a possible restart |
 | Operations | Plain-text logs, no metrics (`FI-05`, `HARD-04`) | Structured logs, then metrics |
 | Operations | Token lifetimes are constants (`HARD-02`) | Read them from the environment |
 | Search | The score threshold cannot be changed without a code change (`SEARCH-06`) | Environment variable |
 
 ## Test gaps
 
-- `app/mcp_server/tools.py` and `main.py` have no tests.
+- `app/mcp_server/tools.py` and `main.py` have no tests. A `test_wiring.py`
+  with four tests was planned (provider wired, registration options, metadata
+  routes, shared secret) and never written.
 - The indexer has no tests: state handling, batching, the main loop.
 - `test_qdrant.py` checks point IDs and method signatures only. No test
-  calls a search or an upsert.
-- No test covers the mail pipeline end to end.
-- OAuth: nothing goes through the SDK's `/authorize` and `/token`; the scope
-  default for clients registered without scopes is untested; no test for a
-  401 on a bad token.
+  calls a search or an upsert. The metadata search and the merge of ADR-027
+  were to have tests; none exists.
+- The IMAP client is tested only through its pure helpers. Connecting,
+  `fetch_since`, `fetch_thread` and the reconnect path have no tests.
+- No test covers the mail pipeline end to end, and none runs against a real
+  IMAP server, although that was promised from an early phase. The
+  reconciliation stub's TODO waits for exactly that.
+- OAuth, in general: nothing goes through the SDK's `/authorize` and
+  `/token`; the scope default for clients registered without scopes is
+  untested; no test for a 401 on a bad token; no test of PKCE rejection.
+- OAuth, the login form: no test sends `resource`; the failure redirect is
+  checked for five parameters, not for `resource` or
+  `redirect_uri_provided_explicitly`; the form's `action` URL is never
+  inspected; no test checks that a hostile client name is escaped. Those two
+  parameters are the ones whose loss breaks the token exchange.
+- OAuth, the provider: no test checks that the `authorize()` URL carries
+  `redirect_uri_provided_explicitly`, `scope` or `resource`, and no test
+  anywhere uses a `resource` other than `None`.
+- `zz-tools/hash-password` has no automated test.
 
 Running the suites without a system Python:
 
@@ -182,10 +259,13 @@ cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
 
 | ID | Improvement | Note |
 |----|-------------|------|
+| FI-01 | Terraform to Ansible hand-off without manual steps | Done, see ADR-019 |
 | FI-02 | Zero-downtime deployment | Rebuild only the changed service, or blue-green with Compose profiles |
 | FI-03 | Automatic rollback | Tag images on a good deploy and fall back to the previous tag |
 | FI-04 | Reconciliation of deleted email | The defect above |
-| FI-05 | Monitoring and alerting | Metrics for indexing lag, search latency and errors |
+| FI-05 | Monitoring and alerting | A Prometheus metrics endpoint on both services, a Grafana dashboard, alerts on indexer failure or prolonged lag. Metrics: indexing lag, search latency, errors |
 | FI-06 | IMAP connection pooling | For `get_thread` under concurrent use |
 | - | Remote Terraform state | Deferred on purpose, see ADR-021 |
 | - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out |
+| - | A way to decline on the login form | The form has no cancel action, so the client never receives `access_denied` |
+| - | Document how operators connect a client | The client entry exists only in [technical-notes.md](technical-notes.md#connecting-clients), and was not tried with Claude Desktop |

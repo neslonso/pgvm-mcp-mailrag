@@ -23,7 +23,7 @@ Status values: **in force**, **in force with changes**, **partly superseded**,
 | ADR-013 | `shared/` as an installable package | In force with changes |
 | ADR-014 | Terraform with `bpg/proxmox` | In force |
 | ADR-015 | Score threshold 0.3 | In force |
-| ADR-016 | IMAP timeouts and concurrency | In force |
+| ADR-016 | IMAP timeouts and concurrency | Not fully implemented |
 | ADR-017 | Simple deployment, limitations accepted | Partly superseded by ADR-025 |
 | ADR-018 | Manual Terraform to Ansible hand-off | Superseded by ADR-019 |
 | ADR-019 | Wrapper passes the VM IP to Ansible | In force |
@@ -59,6 +59,9 @@ not a mail-client plugin, not a multi-tenant service.
   uses one endpoint, survives disconnections better and keeps tokens out of
   query strings.
 - **Impact:** One `/mcp` endpoint. Nginx keeps `proxy_buffering off`.
+- **Assumed, not recorded as tested:** that Claude Desktop connects to a
+  Streamable HTTP server natively. See
+  [technical-notes.md](technical-notes.md#connecting-clients).
 - **Today:** Unchanged for MCP traffic. Nginx also proxies the OAuth routes.
 
 ## ADR-003: Authentication with a shared Bearer token via `TokenVerifier`
@@ -104,8 +107,9 @@ not a mail-client plugin, not a multi-tenant service.
 - **Why:** No GPU on the servers and negligible cost.
 - **Embedding input:** account, subject, sender and date as a header, then the
   cleaned body truncated to 6000 characters. The limit was raised from an
-  initial 2000 to cover long emails. The body is cleaned of quoted replies and
-  signatures before truncation.
+  initial 2000 to cover long emails. The model accepts 8191 tokens and 6000
+  characters is roughly 1500 to 2000, so there is room. The body is cleaned of
+  quoted replies and signatures before truncation.
 - **Today:** In force. Removing legal disclaimers was planned and is not
   implemented.
 
@@ -196,7 +200,10 @@ not a mail-client plugin, not a multi-tenant service.
 ## ADR-014: VM provisioning with Terraform and `bpg/proxmox`
 
 - **Date:** 2026-03-16
-- **Choice:** The `bpg/proxmox` provider.
+- **Choice:** A VM with Docker Compose, provisioned with the `bpg/proxmox`
+  provider.
+- **Why:** A single VM is the right size for this system; Kubernetes was
+  judged overkill. The provider was chosen because it is actively maintained.
 - **Known gotchas:** see [technical-notes.md](technical-notes.md#proxmox-and-terraform).
 - **Today:** In force. The lock file pins provider 0.99.0.
 
@@ -217,18 +224,31 @@ not a mail-client plugin, not a multi-tenant service.
   concurrency constraint.
 - **Why:** Without timeouts a stalled IMAP server hangs MCP requests forever.
   Several operators at once open several IMAP connections.
-- **Today:** In force (constants in `shared/imap_client.py`). The connection
-  limit is described in [technical-notes.md](technical-notes.md#imap).
+- **Today:** Both constants exist in `shared/imap_client.py`, but only the
+  30 s one takes effect: it stays on the connection's socket, and the 60 s
+  value is set in a way that does not reach it. The 60 s overall budget
+  planned for `get_thread` was never built. The connection limit is described
+  in [technical-notes.md](technical-notes.md#imap); with the current code the
+  server opens one IMAP connection at a time.
 
 ## ADR-017: Simple deployment with accepted limitations
 
 - **Date:** 2026-03-16
-- **Choice:** `git pull` plus `docker compose up --build`. Accepted:
-  no automatic rollback on a failed build, and brief downtime while rebuilding.
-- **Today:** The two limitations still apply. Two things changed: deployment
-  is run by Ansible by hand, not by a pipeline (ADR-025), and the health check
-  is no longer just `docker compose ps`; the deploy role sends an MCP
-  `initialize` request locally and over HTTPS.
+- **Choice:** `git pull` plus `docker compose up --build`, from GitHub. An
+  existing self-hosted GitLab was set aside as less simple. Accepted
+  limitations:
+  - No automatic rollback. If the build fails, the previous containers keep
+    running. The gap is containers that start and then crash: nothing rolls
+    those back.
+  - Brief downtime while rebuilding.
+  - The health check proves the containers run, not that Qdrant is reachable
+    or the IMAP credentials work.
+- **Today:** All three limitations still apply. Deployment is run by Ansible
+  by hand, not by a pipeline (ADR-025). The deploy role now also sends an MCP
+  `initialize` request locally and over HTTPS, which shows the server answers
+  but touches no dependency, and its last step prints `docker compose ps`
+  without failing on it. A crash-looping indexer or a bad `accounts.json`
+  still passes a deploy.
 
 ## ADR-018: Manual Terraform to Ansible hand-off
 
@@ -242,7 +262,8 @@ not a mail-client plugin, not a multi-tenant service.
 - **Choice:** `zz-tools/ansible-playbook` runs `terraform output -raw vm_ip`
   and passes it with `-e ansible_host=<IP>`.
 - **Why:** Little code, no external dependency, consistent with `zz-tools/tf`.
-- **Discarded:** A dynamic inventory plugin, which adds a Galaxy collection.
+- **Discarded:** A dynamic inventory plugin, which adds a Galaxy collection,
+  and a Terraform `local-exec` provisioner that writes the inventory.
 - **Today:** In force.
 
 ## ADR-020: One Nginx template, conditional on the certificate
@@ -273,13 +294,17 @@ not a mail-client plugin, not a multi-tenant service.
 - **Choice:** A separate ed25519 key registered on GitHub as a read-only
   deploy key, stored in the Ansible vault and installed on the VM by the
   deploy role. It is not the key used to log in to the VM.
-- **Why:** Separate keys mean separate compromise domains and independent
-  rotation.
+- **Why:** The repository was private at the time and a plain HTTPS clone
+  from the VM failed. Separate keys mean separate compromise domains and
+  independent rotation.
 - **Discarded:** A personal access token (tied to a person, expires, broader
-  scope) and reusing the VM login key (violates least privilege).
-- **Today:** The mechanism is in force. Two premises changed on 2026-04-08:
-  the repository became public, and the vault stopped being versioned
-  (ADR-026).
+  scope), reusing the VM login key (violates least privilege), and making the
+  repository public (it would expose code and history).
+- **Today:** The mechanism is in force and the playbook still requires the
+  key, with an SSH clone URL. Two premises changed on 2026-04-08: the
+  repository became public, so the key is no longer needed to read it, and
+  the vault stopped being versioned (ADR-026). A copy of the private key is
+  also kept locally, gitignored, as a fallback.
 
 ---
 
@@ -318,9 +343,11 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
 ## ADR-025: Manual deployment, no CI/CD
 
 - **Choice:** Deployment is `./zz-tools/ansible-playbook`, run by hand.
-- **Why:** Not recorded. The original plan had a GitHub Actions workflow; it
-  is not in the repository, and the OAuth work listed a pipeline as out of
-  scope.
+- **Why:** Not recorded. A GitHub Actions deploy workflow was built, not only
+  planned: it existed from mid-March 2026 and was still being edited on
+  2026-03-28 (pull, `compose up --build`, a pause, `compose ps`). The code
+  review of 2026-04-03 already found no CI, and the OAuth work listed a
+  pipeline as out of scope. Why it was removed is not recorded.
 
 ## ADR-026: Secrets rendered from the vault; real configuration unversioned
 
@@ -345,6 +372,8 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   fails in the tools fails for the user.
 - **Cost:** Still one embedding call per query; the metadata search uses no
   vector.
+- **Ranking:** see [technical-notes.md](technical-notes.md#indexer-and-search).
+- **Never validated on real data:** see [backlog.md](backlog.md).
 
 ## Choices in the code with no recorded rationale
 
@@ -352,3 +381,10 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
 - Qdrant pinned to `v1.17.1`.
 - VM network configured through a Proxmox snippet for a provider failover IP,
   instead of the cloud-init IP settings.
+
+Smaller choices whose reason is on record:
+
+- The repository is split into `app/`, `infra/` and `zz-tools/` because the
+  root used to mix application, infrastructure and tooling (2026-03-28).
+- One Compose file plus an auto-loaded override, the `deploy` role name and
+  the `zz-` prefix: see [technical-notes.md](technical-notes.md).

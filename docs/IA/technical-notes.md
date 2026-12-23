@@ -4,6 +4,22 @@ Behaviour of the libraries and tools around this project that is not obvious
 from reading the code, and that shaped it. Most of it was learned from the MCP
 SDK source (v1.26) during the OAuth work. Check it again when upgrading.
 
+Treat the SDK statements as leads, not as a specification. The planning's own
+summary of the SDK had errors that reached the code or the plans: the
+signature of `exchange_refresh_token()`, the module that exports
+`AuthorizationParams` (it is `mcp.server.auth.provider`), and the path of the
+protected-resource metadata. Where to look in the SDK source, under `mcp/`:
+
+| File | Holds |
+|------|-------|
+| `server/auth/provider.py` | The provider protocol, the token types, `construct_redirect_uri()` |
+| `server/auth/handlers/` | `authorize.py`, `register.py`, `token.py`, `revoke.py`: what the SDK checks itself |
+| `server/auth/routes.py` | Which routes exist, their methods and CORS |
+| `server/auth/settings.py` | `AuthSettings` and the registration and revocation options |
+| `server/auth/middleware/` | Bearer check and client authentication |
+| `server/fastmcp/server.py` | Constructor checks, `custom_route()`, route assembly |
+| `server/fastmcp/utilities/func_metadata.py` | How a tool function is called |
+
 ## MCP SDK: authentication
 
 ### Who does what
@@ -15,12 +31,16 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
 |--------------|------------------|
 | PKCE S256 verification at `/token` | Stores `code_challenge` with the authorization code |
 | Both metadata endpoints, from `AuthSettings` | Sets `issuer_url` and `resource_server_url` |
-| Client authentication at `/token` | Stores the client the SDK hands over |
-| CORS on the token, register and revoke endpoints | Nothing |
+| Client authentication at `/token`, by `client_secret_post` or `client_secret_basic` | Stores the client the SDK hands over |
+| CORS with a wildcard origin on the token, register, revoke and both metadata endpoints. Deliberately not on `/authorize` | Nothing |
 | Authorization-code expiry check | Sets `expires_at` when creating the code |
 | Redirect URI validation at `/authorize` | Stores the redirect URIs from registration |
-| Generates `client_id` and `client_secret` on registration | Saves the client as received |
+| Generates `client_id` (a UUID4) on registration, and a `client_secret` unless the client asked for `token_endpoint_auth_method: none` | Saves the client as received |
+| Checks that a code or token belongs to the calling client, at `/token` and `/revoke` | Nothing. The provider's `load_authorization_code()` and `load_refresh_token()` ignore their `client` argument, and `revoke_token()` trusts the object it is given |
+| Accepts only `S256` as `code_challenge_method` at `/authorize`, and does not pass the method on | Nothing. There is no method to store or forward |
 | 401 with `WWW-Authenticate` on unauthenticated requests | Nothing |
+
+The CORS exists for browser-based clients such as MCP Inspector.
 
 ### Rules the code depends on
 
@@ -46,7 +66,9 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
   (stores as given, used by the provider).
 - **`revoke_token()` receives a token object,** an `AccessToken` or a
   `RefreshToken`, not a string. The store has no notion of pairs, so the
-  provider keeps an access-to-refresh mapping to revoke both.
+  provider keeps a two-way mapping (access to refresh and refresh to access)
+  to revoke both. The protocol's docstrings ask for this: revoke both tokens
+  whichever one is presented, and rotate both on refresh.
 - **Exchange methods return `OAuthToken`; `load_access_token()` returns
   `AccessToken`.** They are different types: `access_token` and relative
   `expires_in` against `token` and absolute `expires_at`. Returning the wrong
@@ -67,18 +89,70 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
   redirect back to the client. The client's `redirect_uri` may already have a
   query string, which breaks naive concatenation.
 - **`custom_route()` routes are not authenticated.** It is the SDK's intended
-  way to add routes that are part of an auth flow or public. The Starlette app
-  does not exist until `mcp.run()`, so routes cannot be inserted into it
-  beforehand.
+  way to add routes that are part of an auth flow or public. The SDK builds
+  the Starlette app when it runs (`mcp.run()`, or `mcp.streamable_http_app()`
+  called directly), so there is no app to insert routes into beforehand.
+- **Custom routes are added after the SDK's own.** The app is assembled as:
+  the `/mcp` route, the OAuth routes, the protected-resource route, then the
+  custom routes. A custom route therefore cannot replace `/authorize` or
+  `/token`. A health endpoint added with `custom_route()` must use a new path.
+- **`/login` is one route for GET and POST,** dispatching on the method. Two
+  `custom_route()` calls on the same path would create two Starlette routes
+  and depend on their matching order.
+- **`login.py` receives the store and the users helper as arguments** to
+  `register_login_routes(mcp, store, users)`. This keeps it from importing
+  `main.py`. An earlier version took a Starlette app and inserted a `Route`;
+  that explains why the tests build an app from `mcp._custom_starlette_routes`.
+- **The login POST needs `python-multipart`.** Starlette's `request.form()`
+  fails without it. It is installed only as a dependency of `mcp`, like
+  `starlette`, `pydantic` and `uvicorn`, which the code also imports directly.
+  None of them is in `requirements.txt`, so a change in the SDK's dependencies
+  would break `/login` at run time, not at build time.
+- **Sync tools run on the event loop.** The three tools are plain `def`
+  functions, and the SDK calls a sync tool inline (`func_metadata.py`, same in
+  1.26 and 1.30). One `mcp_server` process therefore runs one tool call at a
+  time. A slow `get_thread` or a slow OpenAI call delays every other request,
+  including `/login` and `/token`. The bcrypt check in the login handler is
+  also synchronous.
+- **`AuthSettings` can be passed as a dict.** The server did so before OAuth.
+  It now builds `AuthSettings(...)` explicitly because of the nested
+  registration and revocation options.
 - **Registration requires both grant types.** The SDK rejects a registration
   whose `grant_types` lack `authorization_code` or `refresh_token`. Useful to
   know when a registration returns 400.
-- **Do not bind to localhost.** When the host is `127.0.0.1` or `localhost`
-  the SDK turns on DNS-rebinding protection and rejects requests whose origin
-  is not localhost. The server binds to `0.0.0.0` inside the container; Docker
-  publishes the port on the VM's loopback only.
-- **`required_scopes` is unset.** Any valid token is accepted. Every token
-  gets `read` anyway.
+- **Do not bind to localhost.** When the host is `127.0.0.1`, `localhost` or
+  `::1`, and no `transport_security` argument is given, the SDK turns on
+  DNS-rebinding protection and rejects requests whose `Host` or `Origin` is
+  not local. Behind Nginx the symptom would be an HTTP 421 "Invalid Host
+  header" (403 for a bad `Origin`), because the proxied `Host` is the public
+  name. The server binds to `0.0.0.0` inside the container; Docker publishes
+  the port on the VM's loopback only. The bind host is also a deployment
+  setting (`MCP_SERVER_HOST`, rendered from `group_vars`), so it can be broken
+  from configuration.
+- **`required_scopes` is unset.** Any valid token is accepted. Not every
+  token carries `read`: the shared-secret token does, and so does an OAuth
+  token whose client sent `scope=read` to `/authorize`. A client that sends no
+  `scope` there gets tokens with an empty scope list, because the login
+  handler copies the scopes from the query string. Setting
+  `required_scopes=["read"]` would reject those tokens with a 403.
+- **`scopes_supported` is missing from the protected-resource metadata.** The
+  SDK fills it from `required_scopes`. Only the authorization-server metadata
+  lists `["read"]`. The research before the OAuth work listed the field as
+  required for ChatGPT's discovery; whether ChatGPT needs it is not verified.
+- **`default_scopes` exists.** `ClientRegistrationOptions(default_scopes=...)`
+  makes the SDK assign scopes to a client that registers without any (1.26 and
+  later). The provider does the same by hand in `register_client()`.
+- **The `resource` indicator (RFC 8707) will matter on upgrade.** The MCP
+  spec says a server must validate it; the project deliberately does not. SDK
+  1.26 and 1.27 ignore it. SDK 1.30 adds `AuthSettings.validate_token_resource`.
+  Left unset while `resource_server_url` is set, as here, it logs a
+  `DeprecationWarning` and behaves as off; the warning says it becomes on by
+  default in 3.0. When on, the SDK refuses any token whose `resource` is not
+  the server URL. That would refuse the shared-secret token (built without
+  `resource`), every token issued by a refresh, and tokens of clients that
+  sent no `resource`. `RefreshToken` has no `resource` field in 1.26 and 1.27;
+  1.30 adds it. The image has no lock file, so a rebuild installs the newest
+  1.x.
 
 ### Protected-resource metadata path
 
@@ -92,20 +166,63 @@ prefix location covers either form.
 
 - A test client built from `mcp._custom_starlette_routes` contains only the
   custom routes. It has none of the SDK's middleware or OAuth endpoints, so
-  the unit tests cannot exercise `/authorize` or `/token`. The automated flow
-  test calls the provider and the store directly. The full stack is only
-  covered by `zz-tools/test-oauth.sh` against a deployed server.
+  the current unit tests do not exercise `/authorize` or `/token`. The
+  automated flow test calls the provider and the store directly.
+- **The whole stack can be driven in-process.** `mcp.streamable_http_app()`
+  returns the complete Starlette app: `/mcp`, the OAuth routes, both metadata
+  routes and the custom routes. With Starlette's `TestClient` on it, register,
+  `/authorize`, the login form, `/token` and `/revoke` all answer without a
+  deployment. Tried on 2026-12-23 with SDK 1.26.0 and 1.30.0, building the
+  FastMCP instance as `main.py` does: a wrong PKCE verifier got `invalid_grant`,
+  and the refresh grant reproduced the defect in [backlog.md](backlog.md).
+  When the planning was written this was an open question, and the
+  provider-level test was chosen without trying it. Use the client as a
+  context manager so the app's lifespan runs. Importing `main.py` itself in a
+  test needs `MCP_SERVER_URL` in the environment.
+- `test_oauth_flow_invalid_code_verifier` does not test PKCE rejection. The
+  provider cannot reject a wrong verifier, since the SDK's `/token` handler
+  does that, so the test only checks that the stored challenge is the one
+  generated.
+- Async tests use anyio's pytest plugin (`@pytest.mark.anyio()`), not
+  pytest-asyncio, and call the synchronous `TestClient` from inside async
+  test methods. `anyio` and `httpx` are not declared anywhere; they arrive
+  with `mcp`. The suite was written against pytest 9.0.2, anyio 4.13.0,
+  starlette 1.0.0 and httpx 0.28.1 (April 2026).
+- Local smoke checks used during the work, with the stack up: `curl` the
+  metadata documents and `/login` on `localhost:8765`, and
+  `ls /app/templates/login.html` inside the image. There is no script for
+  them; `test-oauth.sh` only targets a deployed HTTPS host.
 - Create the test client with `follow_redirects=False`, or redirect headers
   cannot be inspected.
 - Use bcrypt with 4 rounds in tests; 12 rounds makes the suite slow.
+- `zz-tools/test-oauth.sh` is the only check against a deployed server. It
+  registers a client whose `redirect_uri` is a public echo service
+  (httpbin.org), so the operator can read the authorization code off the page
+  after logging in. The code and `state` therefore reach a third party, the
+  procedure depends on that site being up, and each run leaves one more
+  registered client in memory until the next restart. The script has no step
+  for refresh or `/revoke`, and it always registers with the default client
+  authentication method.
+- MCP Inspector, a browser-based client, can drive the complete flow
+  (authorize, login, code, token). It was named in the research as the tool
+  for the manual browser check and was never used.
 
 ## Login form
 
 - **303 for the failure redirect, 302 for success.** After a POST, 303 forces
   the browser to switch to GET. A 302 lets some clients repeat the POST and
   resend the credentials.
-- **Autoescape must stay on.** The form shows the client name and scopes,
-  which come from dynamic registration and are attacker-controlled text.
+- **Autoescape must stay on.** The form shows text an outsider controls. The
+  client name comes from dynamic registration. The scopes come straight from
+  the `/login` query string, and so does the name when the `client_id` is not
+  registered: the raw `client_id` is shown instead.
+- **Jinja2 was chosen** because autoescaping comes for free, it needs no
+  frontend build, and it was already familiar from the Ansible templates.
+  Building the HTML with f-strings was rejected as unescaped and error-prone;
+  HTMX, a single-page app and a web framework were rejected as needless for
+  one form.
+- **The form is the only user-visible page in the project.** The owner asked
+  to keep it clean and not to over-invest in it.
 - **Carry every query parameter through the failure redirect.** Rebuilding
   the query from a hand-picked subset loses `resource` or
   `redirect_uri_provided_explicitly`, and the retry then fails at token
@@ -116,35 +233,113 @@ prefix location covers either form.
 ## Passwords
 
 - **bcrypt 5.0 raises `ValueError` for passwords over 72 bytes;** 4.x
-  truncated silently. The pin `<5` and the SHA-256 pre-hash both guard
-  against this. With the pre-hash in place the pin is belt and braces.
+  truncated silently (pyca/bcrypt issue 677). The pin `<5` and the SHA-256
+  pre-hash both guard against this. With the pre-hash in place the pin is belt
+  and braces: during the research the pre-hash pipeline was run on bcrypt
+  5.0.0 and behaved as on 4.x. Later 5.x releases were not tried. This matters
+  for the README's fallback for machines without `uv`, an unpinned
+  `pip install bcrypt`.
 - **Both sides must pre-hash.** A hash generated without the SHA-256 step
   never verifies. `zz-tools/hash-password` applies it and checks its own
-  output.
+  output, which is a self-check, not a check against `oauth_users.py`. The
+  two were last checked against each other by hand on 2026-12-23, with
+  bcrypt 4.3.0 and the `--stdin` mode.
+- **12 rounds costs roughly 200 to 250 ms per check** (an estimate from the
+  planning, not measured on the VM). The owner chose it over 14 rounds, about
+  1 s, and 10 rounds, about 60 ms.
+- **Usernames are case-insensitive** to avoid "Admin" against "admin"
+  confusion. The owner's condition was that operators are told. Keys are
+  lowercased when the file is loaded, so two keys that differ only in case
+  collapse into one without warning. Keep the keys lowercase.
+- **Verify with `bcrypt.checkpw()`,** never by hashing again and comparing.
+- **The users file is read without a lock on every login.** Editing it in
+  place while a login is in progress can produce a one-off JSON error: that
+  login is rejected and an error is logged. Accepted as rare.
 - **bcrypt 4 builds with Rust, not C.** If pip cannot find a wheel it needs a
-  Rust toolchain. Wheels exist for `python:3.12-slim` on x86-64, so the image
-  needs no build tools.
+  Rust toolchain, so adding `build-essential` would not be enough. Wheels
+  exist for `python:3.12-slim` on x86-64 (manylinux_2_28, which needs a recent
+  pip; the image has one), so the image needs no build tools. The sign of a
+  fallback to a source build is "Building wheel for bcrypt" in the build log.
 - **Do not use `passlib`.** Unmaintained and incompatible with bcrypt 4.
+- **Alternatives considered:** `argon2-cffi`, the newer standard, was set
+  aside because bcrypt was already agreed with the owner, is sufficient and
+  installs without build tools. The standard library's `hashlib.scrypt` was
+  the fallback if bcrypt had failed to build.
 
-## ChatGPT as a client
+## Connecting clients
+
+### Claude Desktop and Claude Code (shared token)
+
+The original plan documented this client entry for operators:
+
+```json
+{
+  "mcpServers": {
+    "imap-rag": {
+      "url": "https://<domain>/mcp",
+      "headers": { "Authorization": "Bearer <MCP_API_KEY>" }
+    }
+  }
+}
+```
+
+- The plan assumed Claude Desktop accepts a remote server with `url` and
+  `headers` in its configuration file. There is no record that this was tried
+  with Claude Desktop. The checks on record were made with curl.
+- Claude Code reads the same structure from a project `.mcp.json`, with
+  `"type": "http"` added. That file is gitignored because it holds the token.
+- To test before DNS and TLS exist, open a tunnel with
+  `ssh -L 8765:localhost:8765 <vm>` and point the client at
+  `http://localhost:8765/mcp`. The port is published on the VM's loopback only.
+
+### ChatGPT (OAuth)
 
 Reported by others or observed during the work. Only the scope item is
-confirmed by this project's own code history.
+confirmed by this project's own code history. The research cited OpenAI's
+Apps SDK authentication guide, its MCP server guide and threads on the OpenAI
+community forum; none of it was verified against a ChatGPT account.
 
+- It refuses servers on plain HTTP.
 - It registers a new client on every connection, so a client ID is not a
-  stable identity for a user or a device.
+  stable identity for a user or a device. Under retry loops it was reported
+  to register hundreds of clients in minutes.
 - It registers without scopes. `/authorize` then rejected `scope=read`; the
   provider now assigns `read` to clients registered without scopes.
 - It needs `code_challenge_methods_supported: ["S256"]` in the server
   metadata, which the SDK provides.
-- Community reports say it expects a `client_secret` in the registration
-  response even when it asked for `token_endpoint_auth_method: none`. Not
-  observed here.
+- It sends the `resource` parameter.
+- Community reports say it registers with `token_endpoint_auth_method: none`
+  and still expects a `client_secret` in the response. The suggested
+  workaround, always returning a secret, is not in place: the SDK returns none
+  for that method, and the provider stores the client as received. In-process,
+  such a client completes the flow without a secret. Whether ChatGPT does is
+  not known.
+- The connector form in ChatGPT has an "OAuth Client ID" field. It was
+  reported as briefly mandatory and then optional again. Leave it empty; the
+  server uses dynamic registration.
+- It may also ask for the authorization-server metadata at a path-suffixed
+  URL (RFC 8414). The SDK serves only the unsuffixed one; Nginx would pass
+  either through.
+- Discovery order: an unauthenticated request to `/mcp`, a 401 whose
+  `WWW-Authenticate` header points at the protected-resource metadata, that
+  document, the authorization-server metadata, `/register`, `/authorize`.
+- Symptoms reported by others: a blocked or altered discovery path shows as
+  "Failed to resolve OAuth client" with no detail, while Claude Desktop keeps
+  working; a lost `state` or a malformed redirect shows as a generic
+  connection failure.
 - After a container restart its token is unknown to the server. A plain 401
   may not make it start the flow again; the user may have to disconnect and
-  reconnect the server in ChatGPT. Not verified.
+  reconnect the server in ChatGPT. OpenAI's documentation describes
+  re-authentication being triggered by an MCP-level response carrying
+  `_meta["mcp/www_authenticate"]`. Nothing in the server sends it. Not
+  verified.
+- The connection steps printed by `zz-tools/test-oauth.sh` were written
+  without access to a ChatGPT account.
 
 ## Nginx
+
+Nothing in this section was checked against a running Nginx when it was
+written; it rests on reading the template. The play runs `nginx -t`.
 
 - **The OAuth locations exist in two server blocks:** the TLS block and the
   pre-certificate HTTP block. The HTTP block that exists once there is a
@@ -156,10 +351,35 @@ confirmed by this project's own code history.
 - **`proxy_pass` has no trailing slash,** so paths reach the server unchanged.
 - **The regex is anchored at both ends:** `^/(authorize|token|register|revoke)$`.
   Without `$`, `/token` would also match `/tokenize`.
-- **Location order in the file is for reading only.** Nginx picks exact
-  matches, then the longest prefix, then regexes.
-- **The 300 s read timeout is only on `/mcp`,** for long tool calls. OAuth
-  requests finish in milliseconds and use the 60 s default.
+- **How Nginx picks a location.** An exact match (`=`) wins outright.
+  Otherwise Nginx remembers the longest matching prefix, then tries the regex
+  locations in file order and uses the first that matches; only if none
+  matches does it use the remembered prefix (a prefix marked `^~` skips the
+  regexes). So a regex beats a plain prefix, and order matters between
+  regexes. Today each server block has one regex and it cannot match the
+  prefix paths, so the order of the blocks is irrelevant. A second regex, or
+  one that also matched `/mcp`, `/login` or `/.well-known/`, would take those
+  requests.
+- **A route missing from the list is not an HTTP error.** `return 444` closes
+  the connection, which curl reports as an empty reply. A 200 on a path that
+  merely resembles a listed one points at a missing anchor.
+- **Only listed routes are open** to keep the rest of the domain's paths
+  free for later use, not only to reduce exposure.
+- **Alternatives rejected for the metadata:** two exact-match locations
+  (they need the exact suffix of each document), and serving the JSON as
+  static files (the SDK generates it from the settings).
+- **`/login` has its own location** because it serves HTML and might need its
+  own cache directives. None was ever added.
+- **The 300 s read timeout is only on `/mcp`,** for long tool calls. It was
+  judged enough for Streamable HTTP; the earlier SSE design would have needed
+  about an hour. OAuth requests finish in milliseconds and use the 60 s
+  default.
+- **Checks planned and never run:** request `/token` with an `Origin` header
+  and confirm exactly one `Access-Control-Allow-Origin` comes back; request
+  each OAuth path and confirm the connection is not dropped.
+- **The DNS record must exist before the first Ansible run.** Certbot's
+  validation fails otherwise. `zz-tools/tf apply` checks it; running the
+  Ansible wrapper on its own does not.
 - **The proxy settings are repeated in each location on purpose.** The
   template is small and a macro would hide what each route does.
 - **The conditional template** (ADR-020) deploys twice on a first run: HTTP
@@ -170,7 +390,8 @@ confirmed by this project's own code history.
 - **A bind mount of a missing file creates a directory.** If
   `oauth_users.json` or `accounts.json` does not exist on the host when the
   stack starts, Docker creates a directory with that name. Logins then fail
-  with a read error in the log.
+  with a read error in the log. The server does not check at start-up that
+  the path is a file; such a check was suggested and not built.
 - **A single-file bind mount follows the file's inode.** Tools that replace a
   file by writing a new one and renaming it, as Ansible's `template` module
   does, leave the running container looking at the old content. The users file
@@ -178,10 +399,31 @@ confirmed by this project's own code history.
   `mcp_server` container must be restarted to see the change. This is standard
   Docker behaviour; it was not tested on this deployment.
 - **`oauth_users.json` is mounted unconditionally,** although `.env.example`
-  calls OAuth optional. The file must exist even when OAuth is unused.
+  calls OAuth optional. The file must exist even when OAuth is unused. OAuth
+  was designed as optional (a missing users file only disables OAuth logins),
+  but the deployment does not treat it so: the playbook also refuses to run
+  without at least one OAuth user in the vault.
 - **Restarting `mcp_server` clears all OAuth state.** Clients, codes and
   tokens live in memory. ChatGPT users sign in again; Claude Desktop is not
   affected.
+- **Exactly one `mcp_server` process.** For the same reason, a second worker
+  or replica would not know the first one's clients and tokens, and requests
+  would fail with 401 at random. The research judged memory storage fine up
+  to about 50 users and suggested Redis or SQLite beyond that.
+- **`docker compose run` on one service starts its dependencies.** A one-off
+  `docker compose run --rm mcp_server ...` tries to start Qdrant on port 6333
+  and fails if another Qdrant already holds it. Use `docker run` on the built
+  image for one-off checks.
+- **The Qdrant health check is a bash TCP probe,** not `wget` or `curl` as
+  first planned. The planned form had to be replaced.
+- **One Compose file plus an override.** `docker-compose.yml` serves
+  production and is the base for development. Development differences go in
+  `docker-compose.override.yml`, which Compose loads on its own and which is
+  gitignored. A separate development file was rejected because it needs `-f`
+  on every command.
+- **Losing the `indexer_state` volume is safe but slow.** The indexer starts
+  again from the lookback window; duplicates are skipped before embedding.
+  Only `docker compose down -v` destroys the Qdrant data.
 
 ## Indexer and search
 
@@ -194,29 +436,82 @@ confirmed by this project's own code history.
 - **The code creates both a keyword and a full-text index on `from`.** The
   sender filter now uses text matching.
 - **The body preview was once empty in every result** because the indexer
-  built its records without the body. The fetch now includes it.
+  built its records without the body. The fetch now includes it. Whether the
+  points indexed before that fix were ever re-embedded is not recorded. Point
+  IDs are deterministic and existing points are skipped, so they are never
+  refreshed on their own.
+- **Adding a payload index to a populated collection is non-destructive.**
+  Qdrant builds it over the existing points. `ensure_collection()` creates the
+  indexes, and only the indexer calls it, so a new index appears when the
+  indexer restarts.
+- **`to` is a list of strings.** Qdrant indexes each element separately. If
+  full-text matching on the list had failed, the fallback was to store the
+  recipients as one concatenated string.
+- **How the two searches are merged.** Semantic hits come first, because only
+  they have a score. Metadata hits are ordered newest first, get score 0.0 and
+  `match_type: "metadata"`, and only fill the places left under the limit. When
+  the semantic search fills the limit, exact name matches are dropped.
+- **The 6000-character body limit is far below the model's ceiling.**
+  `text-embedding-3-small` accepts 8191 tokens; 6000 characters is roughly
+  1500 to 2000.
+- **Checking Qdrant by hand,** on the VM's loopback port: the collection's
+  `payload_schema` shows which indexes exist, and a scroll that returns only
+  `body_preview` and `message_id` shows whether previews are stored.
+- **The collection held about 2,255 points on 2026-03-28.** It is the only
+  size figure on record.
+- **`clean_body()` lives in the IMAP client module** and the embeddings
+  module imports it from there. Moving it to a utilities module was suggested
+  and not done.
 
 ## IMAP
 
+- **The mail server is not part of this project.** It is an existing Dovecot
+  managed through a hosting panel. The project does not configure it.
 - **The mail server limits simultaneous connections per user.** Dovecot's
-  default is 10 per user and IP (`mail_max_userip_connections`). Every
-  `get_thread` call opens its own connection, so several operators opening
-  threads on the same mailbox at once can hit the limit. The practical limit
-  was never measured.
+  default is 10 per user and IP (`mail_max_userip_connections`, in
+  `conf.d/20-imap.conf`; raise it there if the limit is ever hit). The
+  practical limit was never measured. With the current code the limit is hard
+  to reach: `mcp_server` runs one tool call at a time (see the sync-tools note
+  above), so it holds one IMAP connection at a time, and the indexer holds one
+  more while it runs.
+- **The timeout in force is 30 s, not 60 s.** `MailBox(timeout=30)` sets the
+  timeout of the connection's socket for its whole life.
+  `socket.setdefaulttimeout(60)` is called afterwards and only affects sockets
+  created later, so the 60 s "operation" value never applies to the IMAP
+  connection. There is no overall deadline for `get_thread` either, although
+  the plan asked for 60 s in total.
 - **`socket.setdefaulttimeout` is process-wide.** The IMAP client sets and
-  resets it around its calls. Harmless while each process does one thing at a
-  time; it would leak into other clients under concurrency.
+  resets it around its calls, so while a fetch runs it also applies to any
+  other socket the process opens.
 - **Reconnection is attempted once,** and only in `fetch_since`.
+- **Header searches need `H(name, value)`** in imap-tools. The first attempt
+  used another form and had to be fixed.
+- **Thread lookup depends on `SEARCH HEADER References`.** Dovecot usually
+  supports it, but a panel-managed configuration may differ. The plan said to
+  test it early; no result is recorded.
 
 ## Proxmox and Terraform
 
 - **Debian 12 cloud images panic on disk resize without a serial device.** The
   VM definition adds one.
 - **Do not enable the QEMU guest agent** unless the image has it installed.
+  Without the agent Proxmox cannot shut the VM down cleanly, which is why the
+  VM has `stop_on_destroy = true`.
 - **LVM-backed datastores cannot hold snippets or uploaded files.** Use a
   directory-based datastore for them.
-- **The provider can need SSH access to the Proxmox host** for some
-  operations, not only the API token.
+- **The provider needs SSH access to the Proxmox host** to upload files and
+  snippets, not only the API token. The provider block has no SSH settings,
+  and the README has the network snippet uploaded by hand.
+- **The cloud image is downloaded with `content_type = "import"`.** Proxmox
+  would not accept the qcow2 image under its own name as an ISO upload; the
+  first plan renamed it to `.img`.
+- **VM size:** 2 vCPU, 4 GB RAM, 40 GB disk. A 1536-dimension float32 vector
+  is about 6 KB, so 100,000 emails take about 1.2 GB with Qdrant's overhead.
+- **Rotating the VM login key** (`infra/ssh/mailrag`, not the GitHub deploy
+  key of ADR-022): generate a new pair, put the public key in
+  `terraform.tfvars`, then either apply Terraform again (cloud-init injects
+  the key) or edit the deploy user's `authorized_keys` on the VM by hand.
+  Whether applying replaces the VM was not checked.
 - **`required_version >= 1.5`** was chosen as a floor because 1.5 introduced
   `import` blocks and is widely available. The wrapper pins the version
   actually used.
@@ -228,7 +523,15 @@ confirmed by this project's own code history.
   it the same SSH session keeps the old group list and `docker compose` fails
   with permission denied.
 - **The readiness check is a real MCP `initialize` request,** retried for up
-  to 150 s, instead of a fixed pause.
+  to 150 s, instead of a fixed pause. It proves the server answers, not that
+  its dependencies work; see ADR-017.
+- **The role is called `deploy`,** not `app`, to avoid confusion with the
+  top-level `app/` directory.
+- **A new environment variable must be added in two places:**
+  `app/.env.example` and the deploy role's `env.j2` template (with its value
+  in `group_vars` or the vault). The production `.env` is rendered only from
+  the template, so a variable added only to the example never reaches
+  production.
 - **`host_key_checking = False`** is acceptable here because the VM is freshly
   provisioned and single-tenant. Reconsider in a shared environment.
 - **The wrapper passes `--private-key`,** which overrides `private_key_file`
@@ -249,3 +552,37 @@ confirmed by this project's own code history.
 - With `uv`, the Ansible virtualenv is created with Python 3.13, the version
   the previous virtualenv ran on. Newer interpreters were not tried with this
   Ansible release.
+- The tools directory is named `zz-tools` so that it sorts last in listings.
+  `zz-private/`, gitignored, follows the same idea for local private material.
+- `FastMCP` takes the host and port in its constructor, not in `run()`. The
+  first plan passed them to `run()`.
+
+## References
+
+The sources the planning cited for the statements above. None was fetched
+again when these notes were written, so a link may have moved.
+
+- MCP authorization specification:
+  <https://modelcontextprotocol.io/specification/draft/basic/authorization>
+- MCP specification changelog:
+  <https://modelcontextprotocol.io/specification/2025-11-25/changelog>
+- MCP Python SDK: <https://github.com/modelcontextprotocol/python-sdk>.
+  Issue 702 discusses custom Starlette middleware against the built-in
+  provider.
+- OpenAI, Apps SDK authentication guide:
+  <https://developers.openai.com/apps-sdk/build/auth>
+- OpenAI, MCP server guide: <https://developers.openai.com/api/docs/mcp>
+- OpenAI community, ChatGPT registering with `token_endpoint_auth_method:
+  none` and expecting a secret:
+  <https://community.openai.com/t/mcp-with-oauth-dynamic-registration-chatgpt-registers-with-token-endpoint-auth-method-none-but-still-expects-a-client-secret/1366118>
+- OpenAI community, the "OAuth Client ID" field:
+  <https://community.openai.com/t/oauth-client-id-is-no-longer-optional/1367103>
+- OpenAI community, troubleshooting the ChatGPT connector's OAuth:
+  <https://community.openai.com/t/resolved-trouble-with-chatgpt-connector-oauth-detailed/1359112>
+- Obsidian Security, common MCP OAuth pitfalls:
+  <https://www.obsidiansecurity.com/blog/when-mcp-meets-oauth-common-pitfalls-leading-to-one-click-account-takeover>
+- Client ID Metadata Documents (SEP-991), a write-up:
+  <https://kane.mx/posts/2025/mcp-oauth-sep-991-simplified-registration/>
+- bcrypt 5.0.0 breaking change: <https://github.com/pyca/bcrypt/issues/677>
+- Qdrant full-text indexes:
+  <https://qdrant.tech/documentation/concepts/indexing/#full-text-index>
