@@ -61,3 +61,6 @@ zz-tools/.cache/
 
 # AI notes that must stay private (unfixed security weaknesses, deployment state)
 docs/IA/*.local.md
+
+# Private local material (archives, command output) that must never be published
+/zz-private/
