@@ -303,10 +303,35 @@ The original plan documented this client entry for operators:
 
 ### ChatGPT (OAuth)
 
-Reported by others or observed during the work. Only the scope item is
-confirmed by this project's own code history. The research cited OpenAI's
-Apps SDK authentication guide, its MCP server guide and threads on the OpenAI
-community forum; none of it was verified against a ChatGPT account.
+The first list is what ChatGPT was seen to do on 2026-12-29, when an
+account connected to the deployed server (SDK 1.30.0); it comes from the MCP
+server's log. The second list was reported by others. The research cited
+OpenAI's Apps SDK authentication guide, its MCP server guide and threads on
+the OpenAI community forum.
+
+Observed on 2026-12-29:
+
+- Discovery: a `POST /mcp` without a token (401), then the
+  protected-resource metadata, the authorization-server metadata and
+  `/.well-known/openid-configuration`. The last one answers 404 and ChatGPT
+  carries on. It ran this sequence several times before registering.
+- It registered one client for the connection, not many.
+- `/authorize` carried `scope=read`, `code_challenge_method=S256`, a
+  `resource` equal to the server URL with a trailing slash, and
+  `ui_locales`. The redirect URI was under
+  `https://chatgpt.com/connector/oauth/`.
+- The flow completed although the protected-resource metadata has no
+  `scopes_supported`.
+- Every tool call opens a new MCP session. Its first `POST /mcp` gets 400
+  and the session is closed; the next one initializes and the call goes
+  through. This happened on every call and broke nothing.
+- The SDK closes a session after 30 minutes without use and logs
+  `idle timeout`.
+- Refresh: on the first tool call after the access token had expired,
+  ChatGPT sent the refresh grant before calling `/mcp`. There was no 401
+  first and no new login.
+
+Reported by others, not observed here unless it says so:
 
 - It refuses servers on plain HTTP.
 - It registers a new client on every connection, so a client ID is not a
@@ -321,8 +346,8 @@ community forum; none of it was verified against a ChatGPT account.
   and still expects a `client_secret` in the response. The suggested
   workaround, always returning a secret, is not in place: the SDK returns none
   for that method, and the provider stores the client as received. In-process,
-  such a client completes the flow without a secret. Whether ChatGPT does is
-  not known.
+  such a client completes the flow without a secret. ChatGPT completed the
+  flow on 2026-12-29; which method it registered with is not in the log.
 - The connector form in ChatGPT has an "OAuth Client ID" field. It was
   reported as briefly mandatory and then optional again. Leave it empty; the
   server uses dynamic registration.
@@ -423,6 +448,13 @@ written; it rests on reading the template. The play runs `nginx -t`.
   `docker compose run --rm mcp_server ...` tries to start Qdrant on port 6333
   and fails if another Qdrant already holds it. Use `docker run` on the built
   image for one-off checks.
+- **A deploy can restart more than the service that changed.** On 2026-12-29
+  only `mcp_server` code had changed, but the previous build was nine months
+  old and Docker no longer had its cache. `docker compose up -d --build`
+  rebuilt both images from scratch, installed the newest release of every
+  library and recreated the indexer too. Qdrant and Dozzle, which use
+  published images, were not touched. The indexer kept its state because it
+  lives in a volume.
 - **The Qdrant health check is a bash TCP probe,** not `wget` or `curl` as
   first planned. The planned form had to be replaced.
 - **One Compose file plus an override.** `docker-compose.yml` serves

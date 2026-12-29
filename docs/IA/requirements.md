@@ -122,7 +122,7 @@ status below is the real one.
 | PROV-03 | `register_client()` stores dynamic client registrations | Met. It keeps the SDK-generated IDs and adds `scope="read"` when the client sent none |
 | PROV-04 | `authorize()` returns a URL to the login page | Met |
 | PROV-05 | `exchange_authorization_code()` returns access and refresh tokens | Met |
-| PROV-06 | `exchange_refresh_token()` rotates tokens | Partial. Rotation works since 2026-12-29 and is tested through the SDK's `/token` handler. The `resource` value is still dropped on refresh, see [backlog.md](backlog.md) |
+| PROV-06 | `exchange_refresh_token()` rotates tokens | Partial. Rotation works since 2026-12-29, is tested through the SDK's `/token` handler and was seen working with ChatGPT in production that day. The `resource` value is still dropped on refresh, see [backlog.md](backlog.md) |
 | PROV-07 | `revoke_token()` removes both tokens of a pair | Met |
 | PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider. No test uses a `resource` value |
 
@@ -174,8 +174,8 @@ status below is the real one.
 | TEST-01 | Unit tests for the store | Met, 25 tests |
 | TEST-02 | Unit tests for users | Met, 13 tests |
 | TEST-03 | The shared secret still works after the OAuth switch | Met: unit tests, and the script passed in production on 2026-12-21 |
-| TEST-04 | Full OAuth flow tested by hand in a browser | Partly evidenced. On 2026-12-21 the script passed client registration and PKCE generation in production. Login, code exchange, a call with an OAuth token and refresh have no recorded run against the deployed server |
-| TEST-05 | ChatGPT connection tested on the deployed endpoint | No recorded run. The script only prints instructions |
+| TEST-04 | Full OAuth flow tested by hand in a browser | Met on 2026-12-29 through ChatGPT rather than step by step by hand: registration, login through the form, code exchange, calls with the OAuth token and a refresh after expiry all succeeded in production. A failed login and `/revoke` remain unchecked, see [backlog.md](backlog.md) |
+| TEST-05 | ChatGPT connection tested on the deployed endpoint | Met on 2026-12-29: ChatGPT connected, called the three tools and refreshed its tokens after an hour. See [backlog.md](backlog.md) |
 
 ### HARD: hardening, deferred
 

@@ -102,6 +102,29 @@ only for the message that started the thread.
 - A full MCP session with the shared secret: `initialize`, then `tools/list`.
 - Dynamic client registration returns 201 with a client ID and secret.
 
+### Checked in production on 2026-12-29
+
+The first deploy since the repository was published, carrying the
+refresh-token fix. Evidence: the playbook's output and the MCP server's
+log, read on the VM.
+
+- The playbook finished with no failure, and both of its checks passed: an
+  `initialize` with the shared secret on the loopback port and over HTTPS.
+- The indexer restarted, kept its state and ran clean cycles against all
+  configured accounts.
+- ChatGPT connected with a new connector: discovery, `/register`,
+  `/authorize`, a successful login through the form in a browser, the code
+  exchange at `/token`, and `/mcp` with the OAuth access token.
+- ChatGPT called the three tools without error: recent email, four
+  searches (the embedding call and both Qdrant queries answered 200) and
+  two threads fetched over IMAP.
+- Refresh: 63 minutes after the tokens were issued, ChatGPT sent the
+  refresh grant, `/token` answered 200, the provider logged the rotation
+  and the next tool calls succeeded with no new login.
+
+What ChatGPT was seen to do is in
+[technical-notes.md](technical-notes.md#chatgpt-oauth).
+
 ### Still unchecked
 
 Against the deployed server:
@@ -110,26 +133,22 @@ Against the deployed server:
   since the switch to OAuth. The check on record is a curl session, and the
   server now advertises OAuth metadata. How the client is configured is in
   [technical-notes.md](technical-notes.md#connecting-clients).
-- Logging in through the form in a browser, including a failed login: the
-  URL should end at `/login?error=...`, the browser should not offer to
-  resubmit, and the error banner should be readable.
-- Exchanging the authorization code for tokens at `/token`.
-- Calling `/mcp` with an OAuth access token.
-- Refreshing a token. Every refresh failed until 2026-12-29; the fix is
-  tested in-process only, through the SDK's `/token` handler.
+- A failed login through the form in a browser: the URL should end at
+  `/login?error=...`, the browser should not offer to resubmit, and the
+  error banner should be readable.
 - Revoking a token at `/revoke`. Nothing has ever called that route over
   HTTP; the script has no step for it.
-- Connecting from ChatGPT itself and running a search. Unknowns that only
-  this can settle: whether it registers with `token_endpoint_auth_method:
-  none` and then misses a `client_secret`, whether it needs `scopes_supported`
-  in the protected-resource metadata, and whether it sends `scope`.
+- Which `token_endpoint_auth_method` ChatGPT registers with. The flow
+  completed, and the server's log does not show the registration body.
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
 - That a 401 makes ChatGPT start the flow again after a restart.
 
 On real data:
 
-- Hybrid search (ADR-027) has no recorded acceptance run. The checks planned
+- Hybrid search (ADR-027) has no recorded acceptance run. Searches from
+  ChatGPT completed without error on 2026-12-29, but nobody compared the
+  results with what was expected. The checks planned
   were: a query with only a surname returns email from or to that contact;
   the sender filter matches part of an address; a query about content still
   works; previews are not empty. Three Qdrant behaviours were marked "verify"
@@ -185,11 +204,12 @@ suggestion when the question was raised.
 | IMAP client | `socket.setdefaulttimeout` is process-wide | Per-connection timeouts |
 | IMAP client | `clean_body()` is a pure function that lives in the IMAP module; the embeddings module imports it from there | Move it to a utilities module |
 | Data | One Qdrant instance, no backup | Snapshot the volume. For scale, Qdrant's cluster mode or its hosted service |
-| Dependencies | No lock files; image builds resolve versions at build time | Generate lock files |
+| Dependencies | No lock files; image builds resolve versions at build time. The deploy of 2026-12-29 rebuilt both images without cache and moved every library to its newest release at once | Generate lock files |
+| Dependencies | Since that deploy `qdrant-client` is 1.21.0 against a Qdrant v1.17.1 server. The client warns at start-up that the versions are incompatible, because the minor versions differ by more than one. Every call seen so far answered 200 | Pin the client to the server's minor version, or upgrade Qdrant |
 | Dependencies | `dozzle:latest` is not pinned | Pin a version |
 | Dependencies | Test dependencies of `app/mcp_server/tests` (`anyio`, `httpx`) are declared nowhere | Add a dev requirements file |
 | Dependencies | `starlette`, `pydantic` and `python-multipart` are used directly but only installed through `mcp` | Declare them |
-| Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; builds install the newest 1.x anyway | Check and raise the floor if needed |
+| Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; builds install the newest 1.x anyway, and it works with 1.21.0 | Check and raise the floor if needed |
 | Dependencies | `imap-tools` has a single maintainer; `mcp` is pinned below 2 | Watch both. Without `imap-tools` the fallback is `imaplib` with hand-written parsing, a large job |
 | Operations | No health endpoint that checks dependencies. The deploy check sends an `initialize`, which touches neither Qdrant nor IMAP, and the last step only prints `docker compose ps` | Add one with `custom_route()` that checks Qdrant; fail the play on a container that is not running |
 | Operations | An unknown access token is rejected without a log line, so 401s after a restart are hard to tell apart | Log it, mentioning a possible restart |
