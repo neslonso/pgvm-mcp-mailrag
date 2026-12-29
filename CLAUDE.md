@@ -26,6 +26,11 @@ as a status tracker; there is no state or roadmap file.
 Do not reverse an accepted decision without the owner's approval. When a
 decision changes, update its entry instead of deleting it.
 
+`zz-private/` is gitignored and exists only on the owner's machine. It holds
+private local notes, such as the reminder for the OAuth login, and archives
+that must never be published. Look there before saying that something of
+that kind is not recorded anywhere.
+
 ## Key decisions
 
 - **MCP transport:** Streamable HTTP, not SSE (deprecated).
