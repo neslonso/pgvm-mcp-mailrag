@@ -64,3 +64,6 @@ docs/IA/*.local.md
 
 # Private local material (archives, command output) that must never be published
 /zz-private/
+
+# Personal instructions for the AI assistant, loaded next to CLAUDE.md
+/CLAUDE.local.md

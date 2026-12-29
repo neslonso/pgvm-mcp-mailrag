@@ -72,6 +72,25 @@ that kind is not recorded anywhere.
 9. **When code tied to an `ADR`, a `D-xx` or a requirement ID changes,**
    update the matching entry in `docs/IA/`.
 
+## Git workflow
+
+- **One branch per change,** named `<prefix>/<name>` with the prefix of the
+  commit type (`fix/`, `docs/`, `chore/`, `revert/`). A trivial change with
+  no behaviour to test, such as one ignore rule, may go straight to `main`.
+- **Test before merging.** Before merging a branch that changes behaviour,
+  give the owner a step-by-step guide to test it (each command and the
+  result to expect) and merge only after they report back. A branch that
+  changes only documents needs the owner's go-ahead, not a test.
+- **Rename a merged branch** to `<prefix>/merged/<name>`: `fix/foo` becomes
+  `fix/merged/foo`.
+- **Do not push unless asked.** The repository is public, so the owner
+  decides what is published and when.
+- **Find out why something is missing before removing references to it.**
+  A file that is absent locally may exist elsewhere, for example on the VM.
+
+Personal instructions that must not be published go in `CLAUDE.local.md`,
+which is gitignored and loaded next to this file.
+
 ## Commands
 
 ```bash
