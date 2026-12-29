@@ -169,7 +169,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
   datetime index on `date`; full-text indexes on `from`, `subject`, `to`.
 - **Infrastructure:** Terraform with `bpg/proxmox`, Ansible, Nginx with
   Let's Encrypt, Debian 12, Docker Compose.
-- **Tests:** pytest. 46 tests in `app/shared/tests`, 76 in
+- **Tests:** pytest. 46 tests in `app/shared/tests`, 91 in
   `app/mcp_server/tests`.
 
 ## Configuration

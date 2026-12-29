@@ -113,7 +113,7 @@ are in [technical-notes.md](technical-notes.md#passwords).
 | D-04 | `load_access_token()` checks the shared secret first, then the OAuth store | As written |
 | D-05 | A shared-secret match returns `AccessToken(client_id="operator", scopes=["read"])` | As written |
 | D-06 | How to reuse `SharedSecretVerifier` was left open | Resolved: an instance is passed to the provider's constructor |
-| D-07 | Refreshing rotates tokens: revoke the old pair, issue a new pair | As written. The method signature has a defect, see [backlog.md](backlog.md) |
+| D-07 | Refreshing rotates tokens: revoke the old pair, issue a new pair | As written since 2026-12-29. Until then the method lacked the `scopes` parameter the SDK passes, so no refresh ever succeeded. The new access token takes the requested scopes; the new refresh token keeps those of the one it replaces (RFC 6749, section 6) |
 | D-08 | Authorization codes are single-use | As written: the code is deleted when exchanged |
 | D-09 | A single scope, `read` | As written |
 | D-10 | Implement revocation if cheap | Implemented. Presenting either token revokes both; the pairing is kept in the provider |

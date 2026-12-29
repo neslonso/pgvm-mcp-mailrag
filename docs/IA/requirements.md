@@ -4,7 +4,8 @@ Requirement IDs appear in code comments, test names and `zz-tools/test-oauth.sh`
 This file says what each one asks for and whether the code meets it.
 
 Status was checked by reading the code on 2026-12-22. Both unit test suites
-pass (76 tests in `app/mcp_server/tests`, 46 in `app/shared/tests`). "Not
+pass (91 tests in `app/mcp_server/tests` since 2026-12-29, 46 in
+`app/shared/tests`). "Not
 verified" means it needs a live deployment to check.
 
 ## Original system
@@ -116,12 +117,12 @@ status below is the real one.
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| PROV-01 | Implement the 9 methods of `OAuthAuthorizationServerProvider` | Partial. All nine exist; `exchange_refresh_token` has the wrong signature, see [backlog.md](backlog.md) |
+| PROV-01 | Implement the 9 methods of `OAuthAuthorizationServerProvider` | Met since 2026-12-29. Until then `exchange_refresh_token` lacked the `scopes` parameter. `TestProtocolConformance` now compares the parameters of all nine with the SDK's protocol |
 | PROV-02 | `load_access_token()` checks the shared secret, then the OAuth store | Met |
 | PROV-03 | `register_client()` stores dynamic client registrations | Met. It keeps the SDK-generated IDs and adds `scope="read"` when the client sent none |
 | PROV-04 | `authorize()` returns a URL to the login page | Met |
 | PROV-05 | `exchange_authorization_code()` returns access and refresh tokens | Met |
-| PROV-06 | `exchange_refresh_token()` rotates tokens | Partial, same defect as PROV-01. The `resource` value is also dropped on refresh |
+| PROV-06 | `exchange_refresh_token()` rotates tokens | Partial. Rotation works since 2026-12-29 and is tested through the SDK's `/token` handler. The `resource` value is still dropped on refresh, see [backlog.md](backlog.md) |
 | PROV-07 | `revoke_token()` removes both tokens of a pair | Met |
 | PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider. No test uses a `resource` value |
 
@@ -173,7 +174,7 @@ status below is the real one.
 | TEST-01 | Unit tests for the store | Met, 25 tests |
 | TEST-02 | Unit tests for users | Met, 13 tests |
 | TEST-03 | The shared secret still works after the OAuth switch | Met: unit tests, and the script passed in production on 2026-12-21 |
-| TEST-04 | Full OAuth flow tested by hand in a browser | Partly evidenced. On 2026-12-21 the script passed client registration and PKCE generation in production. Login, code exchange, a call with an OAuth token and refresh have no recorded run |
+| TEST-04 | Full OAuth flow tested by hand in a browser | Partly evidenced. On 2026-12-21 the script passed client registration and PKCE generation in production. Login, code exchange, a call with an OAuth token and refresh have no recorded run against the deployed server |
 | TEST-05 | ChatGPT connection tested on the deployed endpoint | No recorded run. The script only prints instructions |
 
 ### HARD: hardening, deferred

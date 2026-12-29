@@ -9,28 +9,6 @@ for the items added in the second review, unless it says otherwise.
 
 ## Known defects
 
-### Refresh-token exchange has the wrong signature
-
-`OAuthProvider.exchange_refresh_token()` accepts a client and a refresh token.
-The SDK's token handler calls it with a third argument, the requested scopes.
-Confirmed against SDK 1.26, 1.27 and 1.30.
-
-- **Effect:** every refresh fails, so a ChatGPT session ends when its access
-  token expires after one hour. Reproduced in-process on 2026-12-23 with SDK
-  1.26.0 and 1.30.0: `/token` with `grant_type=refresh_token` raises
-  `TypeError: exchange_refresh_token() takes 3 positional arguments but 4 were
-  given` and answers 500. Not tried against the live server.
-- **Why the tests pass:** they call the method directly with two arguments.
-  Nothing exercises `/token` with `grant_type=refresh_token`.
-- **Where it came from:** the two-argument signature was copied from the
-  plan's summary of the SDK interface, which was marked as verified. The
-  requirement was then ticked by counting the provider's methods, and the
-  planned test of conformance with the protocol was never written.
-- **Fix:** accept `scopes: list[str]`, and add a test that goes through the
-  SDK's handler. `mcp.streamable_http_app()` with a test client makes that
-  possible without a deployment; see
-  [technical-notes.md](technical-notes.md#testing-the-sdk-integration).
-
 ### The vault example defines OAuth users in the wrong shape
 
 `infra/ansible/vault.yml.example` shows `vault_oauth_users` as a list of
@@ -137,7 +115,8 @@ Against the deployed server:
   resubmit, and the error banner should be readable.
 - Exchanging the authorization code for tokens at `/token`.
 - Calling `/mcp` with an OAuth access token.
-- Refreshing a token (fails, see above).
+- Refreshing a token. Every refresh failed until 2026-12-29; the fix is
+  tested in-process only, through the SDK's `/token` handler.
 - Revoking a token at `/revoke`. Nothing has ever called that route over
   HTTP; the script has no step for it.
 - Connecting from ChatGPT itself and running a search. Unknowns that only
@@ -232,9 +211,13 @@ suggestion when the question was raised.
 - No test covers the mail pipeline end to end, and none runs against a real
   IMAP server, although that was promised from an early phase. The
   reconciliation stub's TODO waits for exactly that.
-- OAuth, in general: nothing goes through the SDK's `/authorize` and
-  `/token`; the scope default for clients registered without scopes is
-  untested; no test for a 401 on a bad token; no test of PKCE rejection.
+- OAuth, in general: only the refresh tests (`TestRefreshOverHttp`) go
+  through the SDK's `/register`, `/authorize`, `/token` and `/mcp`, and
+  only on the path where everything succeeds. The scope default for
+  clients registered without scopes is exercised there as a side effect,
+  with no assertion of its own. A 401 is checked only for an access token
+  replaced by a refresh. No test of PKCE rejection, of `/revoke` over HTTP
+  or of a client registered with `token_endpoint_auth_method: none`.
 - OAuth, the login form: no test sends `resource`; the failure redirect is
   checked for five parameters, not for `resource` or
   `redirect_uri_provided_explicitly`; the form's `action` URL is never

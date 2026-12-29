@@ -74,8 +74,12 @@ The CORS exists for browser-based clients such as MCP Inspector.
   `expires_in` against `token` and absolute `expires_at`. Returning the wrong
   one gives a 500 with a Pydantic error at `/token`.
 - **`exchange_refresh_token()` takes three arguments:** client, refresh token
-  and the requested scopes. Confirmed in SDK 1.26, 1.27 and 1.30. The project's
-  method takes two; see [backlog.md](backlog.md).
+  and the requested scopes. Confirmed in SDK 1.26, 1.27 and 1.30. The SDK
+  passes the scopes the client asked for, or the refresh token's own, after
+  checking they are a subset. The project's method took two arguments until
+  2026-12-29, so `/token` answered 500 to every refresh. The SDK calls the
+  provider positionally, so a wrong signature shows only at run time;
+  `TestProtocolConformance` now compares each method with the protocol.
 - **`expires_at` has different types.** `AuthorizationCode.expires_at` is a
   required float; on `AccessToken` and `RefreshToken` it is `int | None`.
 - **`AuthorizationCode` has required fields that are easy to drop:**
@@ -166,15 +170,20 @@ prefix location covers either form.
 
 - A test client built from `mcp._custom_starlette_routes` contains only the
   custom routes. It has none of the SDK's middleware or OAuth endpoints, so
-  the current unit tests do not exercise `/authorize` or `/token`. The
-  automated flow test calls the provider and the store directly.
+  tests on it (the `flow_app` fixture) do not exercise `/authorize` or
+  `/token`; `TestFullOAuthFlow` calls the provider and the store directly.
 - **The whole stack can be driven in-process.** `mcp.streamable_http_app()`
   returns the complete Starlette app: `/mcp`, the OAuth routes, both metadata
   routes and the custom routes. With Starlette's `TestClient` on it, register,
   `/authorize`, the login form, `/token` and `/revoke` all answer without a
   deployment. Tried on 2026-12-23 with SDK 1.26.0 and 1.30.0, building the
   FastMCP instance as `main.py` does: a wrong PKCE verifier got `invalid_grant`,
-  and the refresh grant reproduced the defect in [backlog.md](backlog.md).
+  and the refresh grant reproduced the signature defect that was open then.
+  Since 2026-12-29 the `http_client` fixture in `test_oauth_flow.py` builds
+  the app this way and `TestRefreshOverHttp` uses it. With a valid token,
+  `/mcp` answers 200 to an `initialize` request that carries
+  `Accept: application/json, text/event-stream`, 406 without that header,
+  and 401 to a token that is unknown or was replaced.
   When the planning was written this was an open question, and the
   provider-level test was chosen without trying it. Use the client as a
   context manager so the app's lifespan runs. Importing `main.py` itself in a
