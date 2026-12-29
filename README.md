@@ -185,7 +185,7 @@ Shared library tests:
 
 ```bash
 cd app/shared
-pip install -e ".[dev]"
+pip install -c ../constraints.txt -e ".[dev]"
 python -m pytest tests/
 ```
 
@@ -193,9 +193,14 @@ MCP server tests (requires shared library installed first):
 
 ```bash
 cd app/mcp_server
-pip install -r requirements.txt
+pip install -c ../constraints.txt -r requirements.txt
 python -m pytest tests/
 ```
+
+`app/constraints.txt` lists the exact version of every Python package. The
+Docker images install from it too, so the tests run on what production runs.
+After changing a dependency, regenerate it with `./zz-tools/lock-deps`
+(needs [uv](https://docs.astral.sh/uv/)).
 
 ## Project structure
 

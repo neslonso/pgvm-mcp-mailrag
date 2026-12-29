@@ -155,8 +155,8 @@ The CORS exists for browser-based clients such as MCP Inspector.
   the server URL. That would refuse the shared-secret token (built without
   `resource`), every token issued by a refresh, and tokens of clients that
   sent no `resource`. `RefreshToken` has no `resource` field in 1.26 and 1.27;
-  1.30 adds it. The image has no lock file, so a rebuild installs the newest
-  1.x.
+  1.30 adds it. The installed version is the one pinned in
+  `app/constraints.txt`, 1.30.0 since 2026-12-29.
 
 ### Protected-resource metadata path
 
@@ -454,7 +454,11 @@ written; it rests on reading the template. The play runs `nginx -t`.
   rebuilt both images from scratch, installed the newest release of every
   library and recreated the indexer too. Qdrant and Dozzle, which use
   published images, were not touched. The indexer kept its state because it
-  lives in a volume.
+  lives in a volume. Since ADR-028 a rebuild installs the pinned versions,
+  but it can still recreate both containers.
+- **`constraints.txt` is copied first in both Dockerfiles.** Changing any
+  pin therefore rebuilds both images, even for a package only one of them
+  uses.
 - **The Qdrant health check is a bash TCP probe,** not `wget` or `curl` as
   first planned. The planned form had to be replaced.
 - **One Compose file plus an override.** `docker-compose.yml` serves
@@ -584,8 +588,12 @@ written; it rests on reading the template. The play runs `nginx -t`.
 
 ## Local tooling
 
-- The wrapper scripts need `python3` or `uv`. `zz-tools/hash-password` runs
-  through `uv`.
+- The wrapper scripts need `python3` or `uv`. `zz-tools/hash-password` and
+  `zz-tools/lock-deps` run through `uv` only.
+- `zz-tools/lock-deps` keeps the existing pins unless told to upgrade, so
+  adding a dependency does not move the others. The same file works as a
+  pip constraints file (`-c`) and as a requirements file, which is how the
+  test commands use it.
 - The Ansible wrapper needs an `ssh` client; it stops with a clear message if
   there is none. `zz-tools/tf` skips its DNS check, with a warning, when `dig`
   is missing. That check is what blocks `tf apply` when the domain does not

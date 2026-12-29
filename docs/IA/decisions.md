@@ -375,6 +375,43 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
 - **Ranking:** see [technical-notes.md](technical-notes.md#indexer-and-search).
 - **Never validated on real data:** see [backlog.md](backlog.md).
 
+## ADR-028: Exact dependency versions in one constraints file
+
+- **Date:** 2026-12-29
+- **Choice:** `app/constraints.txt` lists the exact version of every Python
+  package, direct and transitive. Both Dockerfiles pass it to `pip install`
+  with `-c`, and both test suites install from it. `pyproject.toml` and the
+  `requirements.txt` files keep declaring ranges. `zz-tools/lock-deps`
+  regenerates the file with `uv pip compile`, for Python 3.12 on x86-64
+  Linux. Dozzle is pinned to `v10.2.1` in the Compose file.
+- **Why:** There was no lock file, so a rebuild installed whatever was
+  newest. On 2026-12-29 a deploy meant to change four lines of the MCP
+  server found Docker's build cache gone, rebuilt both images and moved
+  every library forward nine months at once. It worked, but nothing had
+  tested that combination, and it started a version warning between
+  `qdrant-client` and the Qdrant server.
+- **Starting point:** the versions production ran after that deploy, which
+  the day's checks had exercised. A fresh resolution gave exactly the same
+  47 packages as `pip freeze` in the two containers.
+- **Why one constraints file and not a lock file per image:** the indexer's
+  packages are a subset of the MCP server's, at the same versions. One file
+  cannot drift between the two images, and pip applies it to whatever each
+  image actually installs.
+- **Checked:** images built locally from the file hold the same packages as
+  production; a lower pin in the file is what gets installed; a pin outside
+  a declared range fails the build instead of being ignored.
+- **Limit:** pip only constrains the packages the file names. A dependency
+  added to `requirements.txt` or `pyproject.toml` without running
+  `lock-deps` is installed at its newest version and nothing complains.
+- **Not pinned, on purpose:** the base image tag `python:3.12-slim`, so
+  rebuilds pick up security patches (a local cache had 3.12.13 the day
+  production built on 3.12.16), and the build backend of the shared
+  package, `setuptools>=68`. Package hashes are not recorded.
+- **Left as it is:** `qdrant-client` 1.21.0 against the Qdrant `v1.17.1`
+  server. Aligning them is a separate change, see [backlog.md](backlog.md).
+- **Cost:** updates no longer happen by themselves. Nobody will notice a
+  security fix in a library unless they run `lock-deps --upgrade`.
+
 ## Choices in the code with no recorded rationale
 
 - Dozzle as a log viewer, bound to localhost on the VM.

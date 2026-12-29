@@ -42,6 +42,9 @@ that kind is not recorded anywhere.
 - **OAuth users:** `oauth_users.json`, an object keyed by username, with
   bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with
   `zz-tools/hash-password`.
+- **Dependencies:** `app/constraints.txt` holds the exact version of every
+  Python package; both images and both test suites install from it.
+  `pyproject.toml` and `requirements.txt` only declare the accepted ranges.
 - **Embeddings:** OpenAI `text-embedding-3-small`, 1536 dimensions, body
   truncated to 6000 characters.
 - **Search:** hybrid. Vector search plus full-text search on `from`, `to` and
@@ -64,6 +67,9 @@ that kind is not recorded anywhere.
 4. **Keep real names, domains and addresses out of tracked files,** including
    examples in docstrings and tests.
 5. **Pin the MCP SDK:** `mcp>=1.26,<2`. Version 2 has breaking changes.
+   After adding or changing a dependency, run `./zz-tools/lock-deps` and
+   commit `app/constraints.txt` with it. A package missing from that file
+   is installed unpinned, without any error.
 6. **`app/shared/` is a Python package** with a `src/` layout. Changing it
    means rebuilding both images.
 7. **Run both test suites** before finishing a code change.
@@ -101,11 +107,18 @@ cd app && docker compose logs -f indexer        # Watch the indexer
 cd app && docker compose logs -f mcp_server     # Watch the MCP server
 
 # Tests, with uv (no system Python needed)
-cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
+cd app/shared && uv run --no-project --python 3.12 --with . \
+  --with-requirements ../constraints.txt --with pytest \
   python -m pytest tests/
 cd app/mcp_server && uv run --no-project --python 3.12 \
-  --with-requirements requirements.txt --with ../shared --with pytest \
+  --with-requirements requirements.txt \
+  --with-requirements ../constraints.txt --with ../shared --with pytest \
   python -m pytest tests/
+
+# Dependencies
+./zz-tools/lock-deps                             # Rewrite app/constraints.txt, keeping pins
+./zz-tools/lock-deps --upgrade-package mcp       # Move one package
+./zz-tools/lock-deps --upgrade                   # Move everything
 
 # OAuth helpers
 ./zz-tools/hash-password                         # bcrypt hash for oauth_users.json
@@ -127,6 +140,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
 ├── app/                                # Application (runs in production)
 │   ├── docker-compose.yml              # qdrant, indexer, mcp_server, dozzle
 │   ├── .env.example, accounts.json.example, oauth_users.json.example
+│   ├── constraints.txt                 # Exact versions of every Python package
 │   ├── shared/                         # Python package used by both services
 │   │   ├── pyproject.toml
 │   │   ├── src/shared/                 # models, embeddings, imap_client, qdrant
@@ -148,7 +162,8 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
 │   ├── proxmox-snippets/               # VM network config example
 │   └── ssh/                            # Public keys only
 ├── zz-tools/                           # tf, ansible-playbook, devctl,
-│                                       # hash-password, test-oauth.sh
+│                                       # hash-password, lock-deps,
+│                                       # test-oauth.sh
 ├── docs/IA/                            # Decisions, requirements, notes, backlog
 ├── CLAUDE.md
 └── README.md
@@ -156,8 +171,9 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
 
 ## Technology stack
 
-- **Python 3.12** in `python:3.12-slim` images. No lock files; versions are
-  ranges in `pyproject.toml` and `requirements.txt`.
+- **Python 3.12** in `python:3.12-slim` images. The ranges below are what
+  `pyproject.toml` and `requirements.txt` declare; the versions installed
+  are the ones in `app/constraints.txt` (ADR-028).
 - **`mcp>=1.26,<2`:** FastMCP, Streamable HTTP, the OAuth authorization
   server provider.
 - **`bcrypt>=4.1,<5`** and **`jinja2>=3.1,<4`:** OAuth users and the login

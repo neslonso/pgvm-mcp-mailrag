@@ -204,12 +204,12 @@ suggestion when the question was raised.
 | IMAP client | `socket.setdefaulttimeout` is process-wide | Per-connection timeouts |
 | IMAP client | `clean_body()` is a pure function that lives in the IMAP module; the embeddings module imports it from there | Move it to a utilities module |
 | Data | One Qdrant instance, no backup | Snapshot the volume. For scale, Qdrant's cluster mode or its hosted service |
-| Dependencies | No lock files; image builds resolve versions at build time. The deploy of 2026-12-29 rebuilt both images without cache and moved every library to its newest release at once | Generate lock files |
-| Dependencies | Since that deploy `qdrant-client` is 1.21.0 against a Qdrant v1.17.1 server. The client warns at start-up that the versions are incompatible, because the minor versions differ by more than one. Every call seen so far answered 200 | Pin the client to the server's minor version, or upgrade Qdrant |
-| Dependencies | `dozzle:latest` is not pinned | Pin a version |
+| Dependencies | Versions are pinned (ADR-028), so nothing updates by itself, security fixes included | Run `./zz-tools/lock-deps --upgrade` from time to time, test and deploy |
+| Dependencies | The base image tag `python:3.12-slim` and the shared package's build backend still float | Pin them if a rebuild ever breaks because of them |
+| Dependencies | Since the deploy of 2026-12-29 `qdrant-client` is 1.21.0, now pinned, against a Qdrant v1.17.1 server. The client warns at start-up that the versions are incompatible, because the minor versions differ by more than one. Every call seen so far answered 200 | Pin the client to the server's minor version in `app/constraints.txt`, or upgrade Qdrant |
 | Dependencies | Test dependencies of `app/mcp_server/tests` (`anyio`, `httpx`) are declared nowhere | Add a dev requirements file |
 | Dependencies | `starlette`, `pydantic` and `python-multipart` are used directly but only installed through `mcp` | Declare them |
-| Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; builds install the newest 1.x anyway, and it works with 1.21.0 | Check and raise the floor if needed |
+| Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; the pinned version is 1.21.0, which has it | Check and raise the floor if needed |
 | Dependencies | `imap-tools` has a single maintainer; `mcp` is pinned below 2 | Watch both. Without `imap-tools` the fallback is `imaplib` with hand-written parsing, a large job |
 | Operations | No health endpoint that checks dependencies. The deploy check sends an `initialize`, which touches neither Qdrant nor IMAP, and the last step only prints `docker compose ps` | Add one with `custom_route()` that checks Qdrant; fail the play on a container that is not running |
 | Operations | An unknown access token is rejected without a log line, so 401s after a restart are hard to tell apart | Log it, mentioning a possible restart |
