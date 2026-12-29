@@ -262,7 +262,7 @@ action_info_containers() {
 ║  Port 8765, localhost only. Nginx proxies /mcp from :443.    ║
 ║  Auth: Bearer token (MCP_API_KEY from vault).                ║
 ║                                                              ║
-║  dozzle (amir20/dozzle:latest)                               ║
+║  dozzle (amir20/dozzle:v10.2.1)                              ║
 ║  ─────────────────────────────                              ║
 ║  Web UI for viewing container logs in real time.             ║
 ║  Port 8080, localhost only. Read-only Docker socket.         ║

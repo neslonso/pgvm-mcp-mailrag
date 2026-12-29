@@ -41,7 +41,7 @@ services:
     restart: unless-stopped
 
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:v10.2.1
     ports:
       - "127.0.0.1:8080:8080"
     volumes:

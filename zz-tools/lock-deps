@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Writes app/constraints.txt: the exact version of every Python package that
+# the two images install, resolved from app/shared/pyproject.toml and the two
+# requirements.txt files (ADR-028).
+#
+# Usage:
+#   ./zz-tools/lock-deps                      Keep current pins; add or drop
+#                                             only what the inputs require.
+#   ./zz-tools/lock-deps --upgrade            Move every package to its newest
+#                                             release inside the declared ranges.
+#   ./zz-tools/lock-deps --upgrade-package mcp    Move one package.
+#
+# Needs uv (https://docs.astral.sh/uv/). After a change, run both test suites
+# and rebuild the images before deploying.
+set -euo pipefail
+
+TOOLS_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$(cd "${TOOLS_DIR}/../app" && pwd)"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "ERROR: uv is required. See https://docs.astral.sh/uv/" >&2
+  exit 1
+fi
+
+# The images are python:3.12-slim on x86-64 Linux; resolve for that target
+# whatever machine this runs on.
+cd "$APP_DIR"
+exec uv pip compile \
+  shared/pyproject.toml \
+  mcp_server/requirements.txt \
+  indexer/requirements.txt \
+  --python-version 3.12 \
+  --python-platform x86_64-unknown-linux-gnu \
+  --custom-compile-command "./zz-tools/lock-deps" \
+  --output-file constraints.txt \
+  --quiet \
+  "$@"
