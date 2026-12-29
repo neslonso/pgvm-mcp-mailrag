@@ -1,4 +1,4 @@
-"""Integration test for the full OAuth 2.1 authorization code flow (TEST-04)."""
+"""Integration tests for the OAuth 2.1 flow: provider level and over HTTP (TEST-04)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 import bcrypt
 import pytest
+from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
@@ -18,11 +19,19 @@ from mcp.server.auth.provider import (
     AuthorizationCode,
     AuthorizationParams,
 )
+from mcp.server.auth.settings import (
+    AuthSettings,
+    ClientRegistrationOptions,
+    RevocationOptions,
+)
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.auth import OAuthClientInformationFull
 
 from login import register_login_routes
 from oauth_users import OAuthUsers
+
+SERVER_URL = "https://mcp.example.com"
+REDIRECT_URI = "https://client.example.com/callback"
 
 
 def generate_pkce_pair() -> tuple[str, str]:
@@ -34,20 +43,150 @@ def generate_pkce_pair() -> tuple[str, str]:
 
 
 @pytest.fixture()
-def flow_app(tmp_path, store, provider):
-    """Build a Starlette test app with login routes and a test user."""
-    # Create test user with bcrypt hash (SHA-256 pre-hash per D-03)
+def flow_users(tmp_path) -> OAuthUsers:
+    """Return an OAuthUsers with one user, testuser / testpass."""
+    # bcrypt hash over a SHA-256 pre-hash, per D-03
     pre = hashlib.sha256(b"testpass").hexdigest().encode("utf-8")
     hashed = bcrypt.hashpw(pre, bcrypt.gensalt(rounds=4)).decode("utf-8")
     users_file = tmp_path / "oauth_users.json"
     users_file.write_text(json.dumps({"testuser": {"password_hash": hashed}}))
-    users = OAuthUsers(users_file=str(users_file))
+    return OAuthUsers(users_file=str(users_file))
 
+
+@pytest.fixture()
+def flow_app(store, provider, flow_users):
+    """Build a Starlette test app with login routes and a test user."""
     mcp = FastMCP("test-flow")
-    register_login_routes(mcp, store, users)
+    register_login_routes(mcp, store, flow_users)
 
     app = Starlette(routes=mcp._custom_starlette_routes)
     return TestClient(app, follow_redirects=False)
+
+
+@pytest.fixture()
+def http_client(store, provider, flow_users):
+    """Yield a test client on the complete app, wired as main.py wires it.
+
+    Unlike flow_app, this app has the SDK's own handlers for /register,
+    /authorize, /token and /mcp, so a request reaches the provider the way
+    it does in production.
+    """
+    mcp = FastMCP(
+        "test-http",
+        host="0.0.0.0",
+        auth_server_provider=provider,
+        auth=AuthSettings(
+            issuer_url=AnyHttpUrl(SERVER_URL),
+            resource_server_url=AnyHttpUrl(SERVER_URL),
+            client_registration_options=ClientRegistrationOptions(
+                enabled=True,
+                valid_scopes=["read"],
+            ),
+            revocation_options=RevocationOptions(enabled=True),
+        ),
+    )
+    register_login_routes(mcp, store, flow_users)
+
+    # The context manager runs the app's lifespan, which /mcp needs.
+    with TestClient(
+        mcp.streamable_http_app(),
+        base_url=SERVER_URL,
+        follow_redirects=False,
+        raise_server_exceptions=False,
+    ) as client:
+        yield client
+
+
+def _obtain_tokens(http_client: TestClient) -> tuple[dict, dict]:
+    """Run register, authorize, login and code exchange over HTTP.
+
+    Returns:
+        The client's credentials for /token, and the token response.
+    """
+    registered = http_client.post(
+        "/register",
+        json={
+            "client_name": "HTTP Flow Test",
+            "redirect_uris": [REDIRECT_URI],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        },
+    ).json()
+    credentials = {
+        "client_id": registered["client_id"],
+        "client_secret": registered["client_secret"],
+    }
+
+    verifier, challenge = generate_pkce_pair()
+    authorize = http_client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": credentials["client_id"],
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scope": "read",
+            "state": "s-http",
+        },
+    )
+    login_url = urlparse(authorize.headers["location"])
+    login = http_client.post(
+        f"{login_url.path}?{login_url.query}",
+        data={"username": "testuser", "password": "testpass"},
+    )
+    code = parse_qs(urlparse(login.headers["location"]).query)["code"][0]
+
+    response = http_client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": REDIRECT_URI,
+            "code_verifier": verifier,
+            **credentials,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return credentials, response.json()
+
+
+def _refresh(http_client: TestClient, credentials: dict, refresh_token: str):
+    """POST the refresh grant to /token and return the response."""
+    return http_client.post(
+        "/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            **credentials,
+        },
+    )
+
+
+def _mcp_initialize_status(http_client: TestClient, access_token: str) -> int:
+    """Return the status /mcp answers to an initialize request with this token.
+
+    200 means the token was accepted and an MCP session opened; 401 means
+    the token was refused.
+    """
+    response = http_client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "flow-test", "version": "0"},
+            },
+        },
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json, text/event-stream",
+        },
+    )
+    return response.status_code
 
 
 @pytest.mark.anyio()
@@ -221,3 +360,54 @@ class TestFullOAuthFlow:
         wrong_digest = hashlib.sha256(wrong_verifier.encode("ascii")).digest()
         wrong_challenge = base64.urlsafe_b64encode(wrong_digest).rstrip(b"=").decode("ascii")
         assert wrong_challenge != challenge, "Wrong verifier must produce different challenge"
+
+
+class TestRefreshOverHttp:
+    """The refresh grant, sent to /token through the SDK's handler (PROV-06).
+
+    Calling the provider directly cannot show whether the SDK and the
+    provider agree on the arguments of exchange_refresh_token().
+    """
+
+    def test_refresh_returns_a_new_token_pair(self, http_client):
+        """/token answers 200 with tokens that differ from the first pair."""
+        credentials, first = _obtain_tokens(http_client)
+
+        response = _refresh(http_client, credentials, first["refresh_token"])
+
+        assert response.status_code == 200, response.text
+        second = response.json()
+        assert second["access_token"] != first["access_token"]
+        assert second["refresh_token"] != first["refresh_token"]
+        assert second["expires_in"] == 3600
+        assert second["scope"] == "read"
+
+    def test_refresh_moves_access_to_the_new_token(self, http_client):
+        """After a refresh /mcp accepts the new access token and not the old."""
+        credentials, first = _obtain_tokens(http_client)
+        assert _mcp_initialize_status(http_client, first["access_token"]) == 200
+
+        second = _refresh(http_client, credentials, first["refresh_token"]).json()
+
+        assert _mcp_initialize_status(http_client, second["access_token"]) == 200
+        assert _mcp_initialize_status(http_client, first["access_token"]) == 401
+
+    def test_refresh_token_works_once(self, http_client):
+        """A refresh token that was already exchanged is refused (D-07)."""
+        credentials, first = _obtain_tokens(http_client)
+        _refresh(http_client, credentials, first["refresh_token"])
+
+        response = _refresh(http_client, credentials, first["refresh_token"])
+
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid_grant"
+
+    def test_refreshed_token_can_be_refreshed_again(self, http_client):
+        """The refresh token issued by a refresh is itself usable."""
+        credentials, first = _obtain_tokens(http_client)
+        second = _refresh(http_client, credentials, first["refresh_token"]).json()
+
+        response = _refresh(http_client, credentials, second["refresh_token"])
+
+        assert response.status_code == 200, response.text
+

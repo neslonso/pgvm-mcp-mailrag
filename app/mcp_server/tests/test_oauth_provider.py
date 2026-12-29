@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -9,6 +10,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    OAuthAuthorizationServerProvider,
     RefreshToken,
 )
 from mcp.shared.auth import OAuthClientInformationFull
@@ -428,7 +430,10 @@ class TestRefreshTokenExchange:
         )
 
     async def _setup_token_pair(
-        self, provider: OAuthProvider, store: OAuthStore
+        self,
+        provider: OAuthProvider,
+        store: OAuthStore,
+        scopes: list[str] | None = None,
     ) -> tuple:
         """Create an initial token pair via exchange_authorization_code."""
         client = self._make_client()
@@ -438,7 +443,7 @@ class TestRefreshTokenExchange:
             code_challenge="challenge",
             redirect_uri="https://example.com/callback",
             redirect_uri_provided_explicitly=True,
-            scopes=["read"],
+            scopes=scopes or ["read"],
         )
         initial = await provider.exchange_authorization_code(client, auth_code)
         return client, initial
@@ -451,7 +456,9 @@ class TestRefreshTokenExchange:
         client, initial = await self._setup_token_pair(provider, store)
         old_refresh = store.get_refresh_token(initial.refresh_token)
         assert old_refresh is not None
-        result = await provider.exchange_refresh_token(client, old_refresh)
+        result = await provider.exchange_refresh_token(
+            client, old_refresh, old_refresh.scopes
+        )
         assert result.access_token != initial.access_token
 
     @pytest.mark.anyio()
@@ -462,7 +469,9 @@ class TestRefreshTokenExchange:
         client, initial = await self._setup_token_pair(provider, store)
         old_refresh = store.get_refresh_token(initial.refresh_token)
         assert old_refresh is not None
-        await provider.exchange_refresh_token(client, old_refresh)
+        await provider.exchange_refresh_token(
+            client, old_refresh, old_refresh.scopes
+        )
         assert store.get_access_token(initial.access_token) is None
 
     @pytest.mark.anyio()
@@ -473,8 +482,41 @@ class TestRefreshTokenExchange:
         client, initial = await self._setup_token_pair(provider, store)
         old_refresh = store.get_refresh_token(initial.refresh_token)
         assert old_refresh is not None
-        await provider.exchange_refresh_token(client, old_refresh)
+        await provider.exchange_refresh_token(
+            client, old_refresh, old_refresh.scopes
+        )
         assert store.get_refresh_token(initial.refresh_token) is None
+
+    @pytest.mark.anyio()
+    async def test_new_access_token_gets_requested_scopes(
+        self, provider: OAuthProvider, store: OAuthStore
+    ) -> None:
+        """The new access token carries the scopes passed in, not all of them."""
+        client, initial = await self._setup_token_pair(
+            provider, store, scopes=["read", "write"]
+        )
+        old_refresh = store.get_refresh_token(initial.refresh_token)
+        assert old_refresh is not None
+        result = await provider.exchange_refresh_token(client, old_refresh, ["read"])
+        new_access = store.get_access_token(result.access_token)
+        assert new_access is not None
+        assert new_access.scopes == ["read"]
+        assert result.scope == "read"
+
+    @pytest.mark.anyio()
+    async def test_new_refresh_token_keeps_original_scopes(
+        self, provider: OAuthProvider, store: OAuthStore
+    ) -> None:
+        """Narrowing an access token must not narrow the next refresh token."""
+        client, initial = await self._setup_token_pair(
+            provider, store, scopes=["read", "write"]
+        )
+        old_refresh = store.get_refresh_token(initial.refresh_token)
+        assert old_refresh is not None
+        result = await provider.exchange_refresh_token(client, old_refresh, ["read"])
+        new_refresh = store.get_refresh_token(result.refresh_token)
+        assert new_refresh is not None
+        assert new_refresh.scopes == ["read", "write"]
 
 
 # ------------------------------------------------------------------
@@ -546,3 +588,32 @@ class TestRevocation:
         assert token_obj is not None
         await provider.revoke_token(token_obj)
         assert store.get_access_token(standalone.token) is None
+
+
+# ------------------------------------------------------------------
+# TestProtocolConformance — PROV-01: the SDK calls these positionally
+# ------------------------------------------------------------------
+
+PROTOCOL_METHODS = [
+    "get_client",
+    "register_client",
+    "authorize",
+    "load_authorization_code",
+    "exchange_authorization_code",
+    "load_refresh_token",
+    "exchange_refresh_token",
+    "load_access_token",
+    "revoke_token",
+]
+
+
+class TestProtocolConformance:
+    """Each provider method takes the parameters the installed SDK passes."""
+
+    @pytest.mark.parametrize("name", PROTOCOL_METHODS)
+    def test_method_takes_the_protocol_parameters(self, name: str) -> None:
+        """A method with the wrong arity only fails when the SDK calls it."""
+        expected = inspect.signature(getattr(OAuthAuthorizationServerProvider, name))
+        actual = inspect.signature(getattr(OAuthProvider, name))
+        assert list(actual.parameters) == list(expected.parameters)
+

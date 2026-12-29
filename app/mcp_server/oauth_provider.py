@@ -185,8 +185,21 @@ class OAuthProvider(OAuthAuthorizationServerProvider):
         self,
         client: OAuthClientInformationFull,
         refresh_token: RefreshToken,
+        scopes: list[str],
     ) -> OAuthToken:
-        """Rotate tokens: revoke old pair, issue new pair."""
+        """Rotate tokens: revoke the old pair, issue a new pair.
+
+        Args:
+            client: The client presenting the refresh token.
+            refresh_token: The stored refresh token being exchanged.
+            scopes: Scopes for the new access token.  The SDK's token handler
+                passes the scopes the client asked for, or the refresh token's
+                own when it asked for none, after checking that they are a
+                subset of the refresh token's.
+
+        Returns:
+            The new access and refresh tokens.
+        """
         # D-07: revoke old pair
         old_access = self._token_pairs.pop(refresh_token.token, None)
         if old_access:
@@ -194,10 +207,11 @@ class OAuthProvider(OAuthAuthorizationServerProvider):
             self._token_pairs.pop(old_access, None)
         self._store.revoke_refresh_token(refresh_token.token)
 
-        # Issue new pair
+        # Issue new pair.  The access token gets the requested scopes; the
+        # refresh token keeps the scopes of the one it replaces (RFC 6749 §6).
         access = self._store.create_access_token(
             client_id=client.client_id,
-            scopes=refresh_token.scopes,
+            scopes=scopes,
         )
         new_refresh = self._store.create_refresh_token(
             client_id=client.client_id,
@@ -212,7 +226,7 @@ class OAuthProvider(OAuthAuthorizationServerProvider):
             access_token=access.token,
             token_type="Bearer",
             expires_in=ACCESS_TOKEN_TTL,
-            scope=(" ".join(refresh_token.scopes) if refresh_token.scopes else None),
+            scope=(" ".join(scopes) if scopes else None),
             refresh_token=new_refresh.token,
         )
 
