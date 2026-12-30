@@ -38,7 +38,8 @@ that kind is not recorded anywhere.
   It checks the shared secret (`MCP_API_KEY`) first, then OAuth tokens.
   FastMCP rejects `auth_server_provider` together with `token_verifier`.
 - **OAuth state:** clients, codes and tokens live in memory. Restarting
-  `mcp_server` signs every ChatGPT user out.
+  `mcp_server` signs every ChatGPT user out, and each of them has to delete
+  the connector in ChatGPT and create it again.
 - **OAuth users:** `oauth_users.json`, an object keyed by username, with
   bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with
   `zz-tools/hash-password`.

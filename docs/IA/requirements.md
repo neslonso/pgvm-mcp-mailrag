@@ -135,7 +135,7 @@ status below is the real one.
 | LOGIN-03 | Inline error on failed authentication | Met in tests. Not checked in a browser |
 | LOGIN-04 | On success, create a code and redirect with `code` and `state` | Met |
 | LOGIN-05 | OAuth parameters survive the form submission | Met by reading the code. The tests cover five of the seven parameters; see [backlog.md](backlog.md#test-gaps) |
-| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. Added after the fact; it was not in the original planning. Tested in-process only, see [backlog.md](backlog.md) |
+| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. Added after the fact; it was not in the original planning. Tested in-process, and ChatGPT completed the flow against the deployed server on 2026-12-30, see [backlog.md](backlog.md) |
 
 ### WIRE: FastMCP integration (`main.py`)
 

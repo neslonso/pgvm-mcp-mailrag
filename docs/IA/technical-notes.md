@@ -354,6 +354,20 @@ Observed on 2026-12-29:
   ChatGPT sent the refresh grant before calling `/mcp`. There was no 401
   first and no new login.
 
+Observed on 2026-12-30, after a deploy restarted `mcp_server` (from what
+the owner saw in the browser, not from the log):
+
+- ChatGPT asked to reconnect and sent `/authorize` with the client ID it
+  had registered before the restart, a redirect URI under
+  `https://chatgpt.com/connector/oauth/` and the same parameters as on
+  2026-12-29. It did not register again.
+- The server no longer knew that client, so the SDK's `/authorize` answered
+  400 with `invalid_request`, "Client ID ... not found", as JSON in the
+  browser.
+- Deleting the connector in ChatGPT and creating it again made it register
+  a new client, and the flow completed. So every restart of `mcp_server`
+  costs each ChatGPT user a new connector, not only a new login.
+
 Reported by others, not observed here unless it says so:
 
 - It refuses servers on plain HTTP.
@@ -386,7 +400,8 @@ Reported by others, not observed here unless it says so:
   connection failure.
 - After a container restart its token is unknown to the server. A plain 401
   may not make it start the flow again; the user may have to disconnect and
-  reconnect the server in ChatGPT. OpenAI's documentation describes
+  reconnect the server in ChatGPT (on 2026-12-30 reconnecting was not
+  enough, see above). OpenAI's documentation describes
   re-authentication being triggered by an MCP-level response carrying
   `_meta["mcp/www_authenticate"]`. Nothing in the server sends it. Not
   verified.
@@ -461,8 +476,9 @@ written; it rests on reading the template. The play runs `nginx -t`.
   but the deployment does not treat it so: the playbook also refuses to run
   without at least one OAuth user in the vault.
 - **Restarting `mcp_server` clears all OAuth state.** Clients, codes and
-  tokens live in memory. ChatGPT users sign in again; Claude Desktop is not
-  affected.
+  tokens live in memory. ChatGPT users sign in again, after deleting and
+  creating their connector again (see
+  [ChatGPT (OAuth)](#chatgpt-oauth)); Claude Desktop is not affected.
 - **Exactly one `mcp_server` process.** For the same reason, a second worker
   or replica would not know the first one's clients and tokens, and requests
   would fail with 401 at random. The research judged memory storage fine up

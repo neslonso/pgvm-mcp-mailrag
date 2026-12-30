@@ -122,6 +122,22 @@ log, read on the VM.
   refresh grant, `/token` answered 200, the provider logged the rotation
   and the next tool calls succeeded with no new login.
 
+### Checked in production on 2026-12-30
+
+The deploy that carried the `/login` parameter check (`LOGIN-06`).
+Evidence: the owner's report of what the browser and ChatGPT showed. The
+server's log was not read.
+
+- The deployed server answers 400 to a `/login` request for a client that
+  is not registered. Before the deploy it answered 200.
+- The restart cleared the registered clients. ChatGPT asked to reconnect
+  and sent `/authorize` with the client ID it held from before the
+  restart; the SDK answered 400, "Client ID ... not found". This happens
+  before `/login` and is the same without the change.
+- After the connector was deleted and created again in ChatGPT, it
+  registered as a new client, the login went through the form and the
+  owner reported it working.
+
 What ChatGPT was seen to do is in
 [technical-notes.md](technical-notes.md#chatgpt-oauth).
 
@@ -142,12 +158,9 @@ Against the deployed server:
   completed, and the server's log does not show the registration body.
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
-- That a 401 makes ChatGPT start the flow again after a restart.
-- That ChatGPT still completes the flow now that `/login` checks its
-  parameters (`LOGIN-06`, 2026-12-30). The tests send to `/authorize` what
-  ChatGPT was seen to send, in-process. Its registration body was never
-  logged, so the tests try a public and a confidential registration. No
-  real client has gone through it.
+- What makes ChatGPT ask to reconnect after a restart. On 2026-12-30 it
+  did ask, and then reused its old client ID; whether a 401 from `/mcp` or
+  a failed refresh prompted it was not looked at.
 
 On real data:
 
@@ -274,6 +287,6 @@ cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
 | FI-05 | Monitoring and alerting | A Prometheus metrics endpoint on both services, a Grafana dashboard, alerts on indexer failure or prolonged lag. Metrics: indexing lag, search latency, errors |
 | FI-06 | IMAP connection pooling | For `get_thread` under concurrent use |
 | - | Remote Terraform state | Deferred on purpose, see ADR-021 |
-| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out |
+| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out, nor that the connector then has to be deleted and created again (seen on 2026-12-30) |
 | - | A way to decline on the login form | The form has no cancel action, so the client never receives `access_denied` |
 | - | Document how operators connect a client | The client entry exists only in [technical-notes.md](technical-notes.md#connecting-clients), and was not tried with Claude Desktop |
