@@ -57,7 +57,7 @@ verified" means it needs a live deployment to check.
 |----|-------------|--------|
 | AUTH-01 | Bearer token required on every MCP connection | Met for `/mcp`. The OAuth endpoints and `/login` are public by design |
 | AUTH-02 | One shared token for all operators | Superseded by ADR-023. The shared token remains for Claude Desktop; OAuth users and tokens exist alongside it |
-| AUTH-03 | HTTP 401 for a missing or invalid token | Enforced by the SDK. Tested over HTTP for an access token replaced by a refresh and for one issued before a restart. A request without a token got 401 in production on 2026-12-29 |
+| AUTH-03 | HTTP 401 for a missing or invalid token | Enforced by the SDK. Tested over HTTP for an access token replaced by a refresh and for one issued before a restart. In production, a request without a token got 401 on 2026-12-29, and so did the first `/mcp` request after a restart on 2026-12-30, when ChatGPT held an access token issued before it |
 
 ### INFRA: infrastructure
 
@@ -86,7 +86,7 @@ verified" means it needs a live deployment to check.
 | NFR-REL-03 | Qdrant errors: exponential backoff, 3 retries, then abort the cycle | Not met. Qdrant calls are not retried |
 | NFR-REL-04 | Unhandled exception: log, sleep 60 s, retry the main loop | Partial: it logs, sleeps 60 s and exits; the container restart policy brings it back |
 | NFR-OPS-01 | Every service runs under Docker Compose | Met |
-| NFR-OPS-02 | State survives restarts in named volumes | Met for the Qdrant data, the indexer's state and, since ADR-029, the OAuth clients someone signed in through. OAuth codes and tokens are kept in memory on purpose (ADR-023) |
+| NFR-OPS-02 | State survives restarts in named volumes | Met for the Qdrant data, the indexer's state and, since ADR-029, the OAuth clients someone signed in through; a saved client was loaded after a restart in production on 2026-12-30. OAuth codes and tokens are kept in memory on purpose (ADR-023) |
 | NFR-OPS-03 | Logs available through `docker compose logs` | Met |
 
 ## OAuth support
@@ -99,7 +99,7 @@ status below is the real one.
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| STORE-01 | In-memory clients with create, get and delete | Met, and extended by ADR-029: a client someone signed in through is also written to `OAUTH_CLIENTS_FILE`, loaded again at start, and dropped after 365 days without a token. A client nobody signed in through stays in memory only |
+| STORE-01 | In-memory clients with create, get and delete | Met, and extended by ADR-029: a client someone signed in through is also written to `OAUTH_CLIENTS_FILE`, loaded again at start, and dropped after 365 days without a token. A client nobody signed in through stays in memory only. In production on 2026-12-30 a registration wrote nothing, the first sign-in wrote the file and a restart loaded the client from it; the 365-day rule is covered by tests only |
 | STORE-02 | Authorization codes with a 10-minute TTL | Met |
 | STORE-03 | Access tokens with a configurable TTL, 1 h by default | Met. The TTL is a method parameter, not an environment variable. Since ADR-029 issuing one also records the day for a saved client, which is what its 365 days count from |
 | STORE-04 | Refresh tokens with a configurable TTL, 24 h by default | Met, same remark |
@@ -130,12 +130,12 @@ status below is the real one.
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| LOGIN-01 | Login form at `/login`, a Jinja2 template with username and password | Met. Never looked at in a browser on record |
+| LOGIN-01 | Login form at `/login`, a Jinja2 template with username and password | Met. Sign-ins went through it in a browser in production on 2026-12-29 and 2026-12-30; nothing is recorded about how it looked |
 | LOGIN-02 | The form shows the client name and requested scopes | Met. Only a registered client reaches the form (`LOGIN-06`); one registered without a name is shown by its ID |
 | LOGIN-03 | Inline error on failed authentication | Met in tests. Not checked in a browser |
 | LOGIN-04 | On success, create a code and redirect with `code` and `state` | Met. Since ADR-029 a success also saves the client to disk, the first time someone signs in through it |
 | LOGIN-05 | OAuth parameters survive the form submission | Met by reading the code. The tests cover five of the seven parameters; see [backlog.md](backlog.md#test-gaps) |
-| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. There are two 400 pages since ADR-030: a `client_id` that is not empty and not registered gets the one that says to delete the connector and create it again, and every other refusal the general one. Added after the fact; it was not in the original planning. Tested in-process, and ChatGPT completed the flow against the deployed server on 2026-12-30, see [backlog.md](backlog.md) |
+| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. There are two 400 pages since ADR-030: a `client_id` that is not empty and not registered gets the one that says to delete the connector and create it again, and every other refusal the general one. Added after the fact; it was not in the original planning. Tested in-process, and ChatGPT completed the flow against the deployed server on 2026-12-30, before and after the deploy that carried ADR-030. The page for an unknown client was seen in a browser that day at `/authorize`, not at `/login`; see [backlog.md](backlog.md) |
 
 ### WIRE: FastMCP integration (`main.py`)
 
@@ -152,14 +152,14 @@ status below is the real one.
 |----|-------------|--------|
 | DOCK-01 | The image contains `templates/` | Met |
 | DOCK-02 | `oauth_users.json` mounted read-only | Met |
-| DOCK-03 | `.env.example` documents `OAUTH_USERS_FILE` | Met. It also documents `OAUTH_CLIENTS_FILE` since ADR-029 |
+| DOCK-03 | `.env.example` documents `OAUTH_USERS_FILE` | Met. It also documents `OAUTH_CLIENTS_FILE` since ADR-029, with the value the production template renders |
 | DOCK-04 | `requirements.txt` includes `jinja2` and `bcrypt` | Met |
 
 ### NGINX: reverse proxy
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| NGINX-01 | Proxy `/authorize` | Met. ChatGPT's requests are in the Nginx log read on 2026-12-30 |
+| NGINX-01 | Proxy `/authorize` | Met. ChatGPT's requests are in the Nginx log read on 2026-12-30, and the page of ADR-030 reached a browser through it that day |
 | NGINX-02 | Proxy `/token` | Met. ChatGPT's requests are in the Nginx log read on 2026-12-30 |
 | NGINX-03 | Proxy `/register` | Met. Answered 201 in production on 2026-12-21 |
 | NGINX-04 | Proxy `/revoke` | Met. ChatGPT called it on 2026-12-22 and 2026-12-30, per the Nginx log read on 2026-12-30 |
@@ -175,8 +175,8 @@ status below is the real one.
 | TEST-01 | Unit tests for the store | Met, 163 tests, most of them on the clients file of ADR-029 |
 | TEST-02 | Unit tests for users | Met, 13 tests |
 | TEST-03 | The shared secret still works after the OAuth switch | Met: unit tests, and the script passed in production on 2026-12-21 |
-| TEST-04 | Full OAuth flow tested by hand in a browser | Met on 2026-12-29 through ChatGPT rather than step by step by hand: registration, login through the form, code exchange, calls with the OAuth token and a refresh after expiry all succeeded in production. A failed login remains unchecked, and so does the effect of `/revoke`, which ChatGPT calls when it reconnects; see [backlog.md](backlog.md) |
-| TEST-05 | ChatGPT connection tested on the deployed endpoint | Met on 2026-12-29: ChatGPT connected, called the three tools and refreshed its tokens after an hour. See [backlog.md](backlog.md) |
+| TEST-04 | Full OAuth flow tested by hand in a browser | Met on 2026-12-29 through ChatGPT rather than step by step by hand: registration, login through the form, code exchange, calls with the OAuth token and a refresh after expiry all succeeded in production. A failed login remains unchecked, and so does the effect of `/revoke`, which ChatGPT has called when reconnecting; see [backlog.md](backlog.md) |
+| TEST-05 | ChatGPT connection tested on the deployed endpoint | Met on 2026-12-29: ChatGPT connected, called the three tools and refreshed its tokens after an hour. On 2026-12-30, with its client saved (ADR-029), it came back from a restart of `mcp_server` with one sign-in, seen once and with an access token that had not expired. See [backlog.md](backlog.md) |
 
 ### HARD: hardening, deferred
 

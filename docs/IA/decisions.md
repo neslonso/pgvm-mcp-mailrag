@@ -441,8 +441,10 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   it again. The logs show that after a refresh failed with 500, with the
   client still known, ChatGPT came back to `/authorize` with the same
   client ID and one sign-in was enough; see
-  [technical-notes.md](technical-notes.md#chatgpt-oauth). A restart should
-  now cost each ChatGPT user one sign-in instead of a new connector.
+  [technical-notes.md](technical-notes.md#chatgpt-oauth). The aim is that
+  a restart costs each ChatGPT user one sign-in instead of a new
+  connector. The one restart tried in production with a saved client
+  did; see **Checked** and **Limits**.
 - **Where:** `OAUTH_CLIENTS_FILE`, by default
   `/app/state/oauth_clients.json`, in the named volume `mcp_server_state`.
   It is the first writable mount of `mcp_server`.
@@ -489,8 +491,8 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
     through would reach the disk.
   - No expiry, or recognising an abandoned client some other way: ChatGPT
     was not seen to send anything when a connector was deleted, and it
-    calls `/revoke` when it reconnects too, so a revocation does not mean
-    the client is gone.
+    has called `/revoke` when reconnecting too, so a revocation does not
+    mean the client is gone.
   - Saving with each client the username of the sign-in, as an earlier
     proposal did: not taken up. The file holds no usernames.
   - A database such as SQLite or Redis, which the research suggested for
@@ -502,14 +504,27 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   second store that reads the same file standing in for the restart. A
   refresh sent by a saved client answers 400 `invalid_grant` instead of
   401, `/authorize` with its client ID redirects to `/login`, and one
-  sign-in gives new tokens.
-- **Limits:** the first deploy of this change still loses the clients
-  registered before it. `docker compose down` keeps the volume;
-  `down -v` or replacing the VM loses it. The 365-day rule trusts the
-  clock: a start with the clock more than 365 days ahead drops every
-  saved client, and correcting the clock does not bring them back. That
-  ChatGPT recovers with one sign-in after a restart with saved clients
-  has not been seen in production, see [backlog.md](backlog.md).
+  sign-in gives new tokens. The same was seen with the built image in
+  Docker, across a container restart. In production the same day, with
+  one ChatGPT account and one connector: a registration wrote
+  nothing; the first sign-in wrote the file, with mode 600 and one
+  entry; and after a restart of `mcp_server` the client was loaded,
+  `/authorize` with its client ID redirected to `/login` and one sign-in
+  was enough, with no new registration and the connector untouched.
+  ChatGPT sent no refresh that time: the access token it held had not
+  expired, `/mcp` answered 401 and it asked to reconnect. The record is in
+  [backlog.md](backlog.md).
+- **Limits:** the first deploy of this change lost the clients
+  registered before it, as it had to: after that deploy, on 2026-12-30,
+  the connector had to be deleted and created again. `docker compose
+  down` keeps the volume; `down -v` or replacing the VM loses it. The
+  365-day rule trusts the clock: a start with the clock more than 365
+  days ahead drops every saved client, and correcting the clock does not
+  bring them back.
+  Recovery with one sign-in was seen once, as above. It has not been
+  seen for a saved client whose access token has expired: ChatGPT then
+  refreshes first and gets the 400 above, and what it does next is not
+  known; see [backlog.md](backlog.md).
 
 ## ADR-030: A browser that brings an unknown client ID gets a page
 
@@ -532,10 +547,11 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   the volume is lost, to a client that registered and that nobody signed
   in through before a restart, to a client whose sign-in never reached the
   clients file, and once more to every connector that exists when ADR-029
-  is first deployed. RFC 6749, section 4.1.2.1, says that for a missing or
-  invalid client identifier the server should inform the resource owner
-  and must not redirect to the redirect URI. The SDK chose JSON for that,
-  and its source notes that the specification leaves the format open.
+  is first deployed, as it did on 2026-12-30. RFC 6749, section 4.1.2.1,
+  says that for a missing or invalid client identifier the server should
+  inform the resource owner and must not redirect to the redirect URI.
+  The SDK chose JSON for that, and its source notes that the
+  specification leaves the format open.
 - **When, at `/authorize`:** only when all four hold: the request is a
   GET; its path is exactly the SDK's `AUTHORIZATION_PATH`; its `Accept`
   header contains `text/html`; and `client_id` in the query string is not
@@ -618,11 +634,16 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   `/login` with an unknown client. A test client sent them all. A second
   run of 320 requests, and 20,000 random ones, found no other difference
   than the 413 above. A headless Firefox rendered the page from a local
-  server.
+  server. In production the same day, after the deploy lost
+  the client ChatGPT held, the owner pressed reconnect in ChatGPT and
+  the browser window it opened showed the page, heading and both
+  paragraphs word for word the template's. The status was 400 and the
+  warning was logged. So that window asks for HTML, as any browser does.
 - **Limits:** the server controls only this page. What the application
-  shows before and after it is the application's. The page has not been
-  seen in a ChatGPT window, and whether that window asks for HTML, as a
-  browser does, is not known; see
+  shows before and after it is the application's. The page was seen in
+  a window opened by ChatGPT once, in one browser; whether every way
+  ChatGPT has of opening `/authorize` asks for HTML is not known. At
+  `/login` the page has not been seen in production; see
   [backlog.md](backlog.md). The page cannot send the user back to the
   application. A browser no longer sees what else the SDK found wrong
   with such a request; a program still does.

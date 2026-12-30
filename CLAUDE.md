@@ -40,10 +40,11 @@ that kind is not recorded anywhere.
 - **OAuth state:** codes and tokens live in memory, so restarting
   `mcp_server` signs every ChatGPT user out. A registered client is also
   written to `OAUTH_CLIENTS_FILE` once someone signs in through it, so
-  that signing in again should be enough after a restart, and is dropped
-  after 365 days without a token (ADR-029). When the server does not know
-  a client, its user has to delete the connector in ChatGPT and create it
-  again; a browser that brings such a client to `/authorize` or `/login`
+  that signing in again is enough after a restart, and is dropped after
+  365 days without a token (ADR-029). Seen once in production;
+  `docs/IA/backlog.md` has what is still unchecked. When the server does not
+  know a client, its user has to delete the connector in ChatGPT and create
+  it again; a browser that brings such a client to `/authorize` or `/login`
   gets a page that says so (ADR-030).
 - **OAuth users:** `oauth_users.json`, an object keyed by username, with
   bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with

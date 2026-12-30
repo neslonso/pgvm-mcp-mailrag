@@ -124,9 +124,11 @@ log, read on the VM.
 
 ### Checked in production on 2026-12-30
 
-The deploy that carried the `/login` parameter check (`LOGIN-06`).
-Evidence: the owner's report of what the browser and ChatGPT showed, and
-the Nginx and container logs, read later that day.
+Two deploys that day.
+
+**Morning:** the deploy that carried the `/login` parameter check
+(`LOGIN-06`). Evidence: the owner's report of what the browser and ChatGPT
+showed, and the Nginx and container logs, read later that day.
 
 - The deployed server answers 400 to a `/login` request for a client that
   is not registered. Before the deploy it answered 200.
@@ -138,6 +140,52 @@ the Nginx and container logs, read later that day.
 - After the connector was deleted and created again in ChatGPT, it
   registered as a new client, the login went through the form and the
   owner reported it working.
+
+**Evening:** the deploy that carried ADR-029 and ADR-030, and a deliberate
+restart of `mcp_server` after it. Evidence: the playbook's output, the
+owner's report of what the browser and ChatGPT showed, and the container
+log and listings of the state directory, read on the VM that evening.
+All of it with one ChatGPT account and one connector at a time.
+
+- The playbook finished with no failure. `mcp_server` and the indexer
+  were recreated; Qdrant and Dozzle were not touched. Compose created the
+  volume `app_mcp_server_state`, with no Ansible task for it, and the
+  server started with `No saved clients yet`.
+- The page of ADR-030, in the browser window ChatGPT opens to reconnect.
+  The deploy lost the client registered that morning, as the first deploy
+  of ADR-029 had to. ChatGPT's refresh got 401 at `/token`, the owner
+  pressed reconnect, and the window showed the page: "Connection no
+  longer valid" and both paragraphs, word for word the template's. The
+  answer was 400 and the log has
+  `Authorize request rejected invalid=client_id`. So that window asks
+  for HTML.
+- Registration alone writes nothing. The owner deleted the connector and
+  created it again; `/register` answered 201, and the state directory was
+  still empty.
+- The first sign-in writes the clients file. The log has
+  `Client kept across restarts client=<id>` at the instant of the
+  successful login. `/app/state/oauth_clients.json` then existed with
+  mode 600, owned by root, with no temporary file beside it. It held one
+  entry with the keys `client`, `signed_in` and `last_token`, both dates
+  that day.
+- The client ChatGPT registered is stored with
+  `token_endpoint_auth_method` `client_secret_post` and a client secret;
+  its `client_name` is "ChatGPT". Read from the saved entry. So ChatGPT
+  did not ask for `none`. Whether it sent `client_secret_post` or left
+  the field out is not shown: the SDK stores that value in both cases.
+- After a restart with the client saved, one sign-in was enough. The
+  owner ran `docker compose restart mcp_server` on the VM. The server
+  logged `Loaded saved clients count=1` and did not rewrite the file.
+  ChatGPT's next `POST /mcp` got 401; the access token it held was nine
+  minutes old. It sent no refresh and no `/revoke`, and asked to
+  reconnect.
+  `/authorize` with the same client ID answered 302, the form came up,
+  and after one sign-in `/token` answered 200 and `/mcp` 200. Nothing
+  was sent to `/register`, and the owner did not touch the connector.
+  This was one restart, and that access token had not expired; the
+  other case is under "Still unchecked".
+- The `mcp_server` log has no `ERROR` line and no traceback from the
+  deploy to the end of these checks.
 
 What ChatGPT was seen to do is in
 [technical-notes.md](technical-notes.md#chatgpt-oauth).
@@ -153,38 +201,28 @@ Against the deployed server:
 - A failed login through the form in a browser: the URL should end at
   `/login?error=...`, the browser should not offer to resubmit, and the
   error banner should be readable.
-- That `/revoke` revokes. ChatGPT calls the route when it reconnects, and
-  it answered 200 twice on 2026-12-22, but nobody checked that the tokens
-  stopped working. The script has no step for it and no test goes through
-  the route.
-- Which `token_endpoint_auth_method` ChatGPT registers with. The flow
-  completed, and the server's log does not show the registration body.
-  The clients file will show it once a ChatGPT client is saved (ADR-029).
+- That `/revoke` revokes. ChatGPT has called the route when
+  reconnecting, though not every time, and it answered 200 twice on
+  2026-12-22, but nobody checked that the tokens stopped working. The
+  script has no step for it and no test goes through the route.
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
-- That ChatGPT recovers with one sign-in after a restart with saved
-  clients (ADR-029). Its refresh then answers 400 `invalid_grant`; the
-  recoveries seen so far followed a 500, with the client still known.
-  Two refreshes that were answered 400, on 2026-04-06 and 2026-12-27,
-  were followed by no `/authorize` in the log. The recovery can only be
-  seen in production, after this change is deployed and `mcp_server` is
-  restarted once more: the deploy itself still loses the clients
-  registered before it.
-- That the clients file is written in production: after the first sign-in
-  following the deploy, `/app/state/oauth_clients.json` should exist in
-  the `mcp_server` container with mode 600, and the log should have
-  `Client kept across restarts client=<id>`.
-- That a ChatGPT window shows the page of ADR-030. The page was checked
-  in-process and against a local server, with a browser's `Accept` header
-  sent by a test client, and a headless Firefox rendered it; nobody has
-  seen it in ChatGPT. Any browser shows it at `/authorize?client_id=x` on
-  a server that has this change, local or deployed. To see it in ChatGPT,
-  watch the first reconnection after the deploy that carries ADR-029,
-  provided that deploy carries this change too: it loses the clients
-  registered before it. The window should show "Connection no longer
-  valid" and the instruction to delete the connector and create it again.
-  If it shows the JSON error, that window does not ask for HTML. The log
-  should have `Authorize request rejected invalid=client_id`.
+- That ChatGPT recovers with one sign-in after a restart with a saved
+  client (ADR-029) whose access token has expired, that is, after more
+  than an hour without use. The recovery seen on 2026-12-30 was with an
+  access token that had not expired: the 401 came from `/mcp` and
+  ChatGPT sent no refresh. With an expired one ChatGPT refreshes first,
+  and the server answers 400 `invalid_grant` (checked in-process and in
+  Docker locally); what ChatGPT does next has not been seen. The only
+  recoveries on record after a failed refresh were after a 500, with the
+  client still known. Two refreshes that were answered 400, on
+  2026-04-06 and 2026-12-27, were followed by no `/authorize` in the
+  log. It will show at the first restart or deploy that finds the
+  connector unused for more than an hour: ChatGPT should ask to
+  reconnect and one sign-in should be enough, with no `POST /register`
+  in the log.
+- The page of ADR-030 at `/login`, in a browser. It was seen in
+  production only at `/authorize`; at `/login` it is covered by tests.
 
 On real data:
 
@@ -317,6 +355,6 @@ cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
 | FI-05 | Monitoring and alerting | A Prometheus metrics endpoint on both services, a Grafana dashboard, alerts on indexer failure or prolonged lag. Metrics: indexing lag, search latency, errors |
 | FI-06 | IMAP connection pooling | For `get_thread` under concurrent use |
 | - | Remote Terraform state | Deferred on purpose, see ADR-021 |
-| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out. Since ADR-029 signing in again should be enough. The connector has to be deleted and created again only when the server no longer knows its client: one registered before ADR-029 was deployed, one that nobody signed in through before a restart, one unused for 365 days, one whose sign-in never reached the clients file (logged as `Client not kept across restarts`), or any after the `mcp_server_state` volume is lost. Since ADR-030 the server's page says so in the browser when it happens; a document for operators is still missing |
+| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out. Since ADR-029 signing in again is enough when the server kept the client: seen once in production, on 2026-12-30, with an access token that had not expired (the other case is under "Still unchecked"). The connector has to be deleted and created again only when the server no longer knows its client: one registered before ADR-029 was deployed, one that nobody signed in through before a restart, one unused for 365 days, one whose sign-in never reached the clients file (logged as `Client not kept across restarts`), or any after the `mcp_server_state` volume is lost. Since ADR-030 the server's page says so in the browser when it happens, as it did in the window ChatGPT opened on 2026-12-30; a document for operators is still missing |
 | - | A way to decline on the login form | The form has no cancel action, so the client never receives `access_denied` |
 | - | Document how operators connect a client | The client entry exists only in [technical-notes.md](technical-notes.md#connecting-clients), and was not tried with Claude Desktop |

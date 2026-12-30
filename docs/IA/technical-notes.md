@@ -89,8 +89,11 @@ The CORS exists for browser-based clients such as MCP Inspector.
   client whose refresh token is unknown or expired, `/token` answers 400
   `invalid_grant`. After a restart a client that was not saved gets the
   first set and a saved one (ADR-029) gets the second. Read in SDK 1.30.0
-  and seen in-process. At `/authorize` a browser gets a page in place of
-  that JSON (ADR-030); a program still gets the JSON.
+  and seen in-process. In production the first set was seen on
+  2026-12-30. The 400 at `/token` was not seen after a restart; the two
+  400s in the older logs are in [ChatGPT (OAuth)](#chatgpt-oauth). At
+  `/authorize` a browser gets a page in place of that JSON (ADR-030); a
+  program still gets the JSON.
 - **`expires_at` has different types.** `AuthorizationCode.expires_at` is a
   required float; on `AccessToken` and `RefreshToken` it is `int | None`.
 - **`AuthorizationCode` has required fields that are easy to drop:**
@@ -173,7 +176,8 @@ The CORS exists for browser-based clients such as MCP Inspector.
 - **`scopes_supported` is missing from the protected-resource metadata.** The
   SDK fills it from `required_scopes`. Only the authorization-server metadata
   lists `["read"]`. The research before the OAuth work listed the field as
-  required for ChatGPT's discovery; whether ChatGPT needs it is not verified.
+  required for ChatGPT's discovery; ChatGPT completed the flow without
+  it on 2026-12-29, see [ChatGPT (OAuth)](#chatgpt-oauth).
 - **`default_scopes` exists.** `ClientRegistrationOptions(default_scopes=...)`
   makes the SDK assign scopes to a client that registers without any (1.26 and
   later). The provider does the same by hand in `register_client()`.
@@ -316,8 +320,10 @@ prefix location covers either form.
 - **The template holds every page a user sees:** the form, the general 400
   page of `/login` and the page of ADR-030, which `/authorize` answers
   with too. The first two carry the title "Sign In"; the page of ADR-030
-  has its heading as title. Until 2026-12-30 the form was the only page. The owner asked to
-  keep it clean and not to over-invest in it.
+  has its heading as title. Until 2026-12-30 the form was the only page.
+  The owner asked to keep it clean and not to over-invest in it. In
+  production on 2026-12-30 the owner's browser showed the form and, at
+  `/authorize`, the page of ADR-030.
 - **Carry every query parameter through the failure redirect.** Rebuilding
   the query from a hand-picked subset loses `resource` or
   `redirect_uri_provided_explicitly`, and the retry then fails at token
@@ -391,10 +397,12 @@ The original plan documented this client entry for operators:
 
 The first list is what ChatGPT was seen to do on 2026-12-29, when an
 account connected to the deployed server (SDK 1.30.0); it comes from the MCP
-server's log. The next two come from the restart of 2026-12-30 and from the
-Nginx and container logs read that day. The last list was reported by
-others. The research cited OpenAI's Apps SDK authentication guide, its MCP
-server guide and threads on the OpenAI community forum.
+server's log. The next three come from 2026-12-30: the restart caused by
+the morning deploy, the evening deploy with a deliberate restart after
+it, and what the Nginx and container logs read that morning show back to
+April. The last list was reported by others. The research cited OpenAI's
+Apps SDK authentication guide, its MCP server guide and threads on the
+OpenAI community forum.
 
 Observed on 2026-12-29:
 
@@ -418,13 +426,15 @@ Observed on 2026-12-29:
   ChatGPT sent the refresh grant before calling `/mcp`. There was no 401
   first and no new login.
 
-Observed on 2026-12-30, after a deploy restarted `mcp_server` (first from
-what the owner saw in the browser, then in the Nginx and container logs):
+Observed on 2026-12-30, after the morning deploy restarted `mcp_server`
+(first from what the owner saw in the browser, then in the Nginx and
+container logs):
 
 - ChatGPT first sent a refresh to `/token`. The server no longer knew the
   client, so the answer was 401. Seconds later ChatGPT sent the browser to
-  `/authorize`. So the failed refresh, not a 401 from `/mcp`, is what
-  prompted the reconnect.
+  `/authorize`. So that time the failed refresh, not a 401 from `/mcp`,
+  is what prompted the reconnect. That evening a 401 from `/mcp` did, see
+  the next list.
 - That `/authorize` carried the client ID registered before the restart, a
   redirect URI under `https://chatgpt.com/connector/oauth/` and the same
   parameters as on 2026-12-29. ChatGPT did not register again.
@@ -436,11 +446,47 @@ what the owner saw in the browser, then in the Nginx and container logs):
   `mcp_server` cost each ChatGPT user a new connector, not only a new
   login.
 - Since ADR-030 a browser gets a page in place of that JSON, and the page
-  gives the instruction of the previous point. It has not been seen in a
-  ChatGPT window: that depends on the window asking for HTML, as a browser
-  does. See [backlog.md](backlog.md).
+  gives the instruction of the previous point. It was seen that evening,
+  see the next list.
 
-Read in the same logs, which go back to April 2026:
+Observed on 2026-12-30, after the evening deploy, which carried ADR-029
+and ADR-030, and after a deliberate `docker compose restart mcp_server`
+(from what the owner saw in the browser and in ChatGPT, and from the
+container log and the clients file; one account, one connector at a
+time):
+
+- The deploy lost the client registered that morning. ChatGPT again sent
+  a refresh to `/token` first and got 401. The owner pressed reconnect,
+  and the browser window ChatGPT opened, sent to `/authorize` with the
+  old client ID, showed the page of ADR-030 with status 400. So that
+  window asks for HTML, as any browser does.
+- For the connector created in place of the deleted one, the log has
+  three `POST /mcp` answered 401 and then `/register`, 201.
+- ChatGPT's registration as the SDK stored it, read from the saved
+  entry: `client_name` "ChatGPT", `token_endpoint_auth_method`
+  `client_secret_post`, and a client secret issued by the SDK. The SDK
+  stores that method both when the client sends it and when it sends
+  none, so the entry shows only that ChatGPT did not ask for `none`.
+- After the deliberate restart, with that client saved (ADR-029), one
+  `POST /mcp` got 401; the access token ChatGPT held had been issued
+  nine minutes earlier and had not expired. It sent no refresh and no
+  `/revoke`. It asked to reconnect and sent the browser to `/authorize`
+  with the same client ID: 302, the form, one sign-in, `/token` 200,
+  then `/mcp` 200. It did not register again and the connector was not
+  touched.
+- So that day two answers were seen to make ChatGPT ask to reconnect: a
+  401 at `/token` to a refresh, when the access token had expired, and
+  a 401 at `/mcp`, when it had not. Reconnecting worked when the server
+  still knew the client and did not when it had lost it.
+- Not seen yet: a restart with a saved client whose access token has
+  expired, after more than an hour without use. ChatGPT then refreshes
+  first, and the answer is 400 `invalid_grant` instead of 401 or 500
+  (checked in-process and in Docker locally). What ChatGPT does next was
+  not observed; the two 400s in the next list show nothing either way.
+  See [backlog.md](backlog.md).
+
+Read that morning in the Nginx and container logs, which go back to
+April 2026:
 
 - With the client still known, a refresh that failed with 500 ended in
   one sign-in. On 2026-12-22, twice, the refresh answered 500 (the defect
@@ -455,10 +501,6 @@ Read in the same logs, which go back to April 2026:
   so it shows nothing about recovery either way.
 - ChatGPT's redirect URI was the same in every authorization from April to
   December, across the six client IDs it registered.
-- Not seen yet: a restart with saved clients (ADR-029). The refresh then
-  answers 400 `invalid_grant` instead of 401 or 500, and whether ChatGPT
-  recovers with one sign-in as it did above can only be seen in
-  production; see [backlog.md](backlog.md).
 
 Reported by others, not observed here unless it says so:
 
@@ -477,8 +519,10 @@ Reported by others, not observed here unless it says so:
   and still expects a `client_secret` in the response. The suggested
   workaround, always returning a secret, is not in place: the SDK returns none
   for that method, and the provider stores the client as received. In-process,
-  such a client completes the flow without a secret. ChatGPT completed the
-  flow on 2026-12-29; which method it registered with is not in the log.
+  such a client completes the flow without a secret. Not what was seen
+  here: the client ChatGPT registered on 2026-12-30 is stored with
+  `client_secret_post` and a secret, so it did not ask for `none`; see
+  above. The log does not show the method of the earlier registrations.
 - The connector form in ChatGPT has an "OAuth Client ID" field. It was
   reported as briefly mandatory and then optional again. Leave it empty; the
   server uses dynamic registration.
@@ -494,11 +538,13 @@ Reported by others, not observed here unless it says so:
   connection failure.
 - After a container restart its token is unknown to the server. A plain 401
   may not make it start the flow again; the user may have to disconnect and
-  reconnect the server in ChatGPT (on 2026-12-30 a failed refresh did make
-  it start the flow again, and reconnecting was not enough, see above).
+  reconnect the server in ChatGPT. Observed here on 2026-12-30: a failed
+  refresh made it ask to reconnect, and so did a plain 401 from `/mcp`.
+  Reconnecting was enough when the server still knew the client and not
+  when it did not, see above.
   OpenAI's documentation describes re-authentication being triggered by an
   MCP-level response carrying `_meta["mcp/www_authenticate"]`. Nothing in
-  the server sends it. Not verified.
+  the server sends it, and ChatGPT asked to reconnect without it.
 - The connection steps printed by `zz-tools/test-oauth.sh` were written
   without access to a ChatGPT account.
 
@@ -537,7 +583,8 @@ written; it rests on reading the template. The play runs `nginx -t`.
 - **`/login` has its own location** because it serves HTML and might need its
   own cache directives. None was ever added. Since ADR-030 `/authorize` can
   answer with HTML too, through the regex location, which did not change;
-  the server sets `Cache-Control: no-store` on that page itself.
+  the server sets `Cache-Control: no-store` on that page itself. The page
+  reached a browser through that location in production on 2026-12-30.
 - **The 300 s read timeout is only on `/mcp`,** for long tool calls. It was
   judged enough for Streamable HTTP; the earlier SSE design would have needed
   about an hour. OAuth requests finish in milliseconds and use the 60 s
@@ -574,18 +621,25 @@ written; it rests on reading the template. The play runs `nginx -t`.
 - **Restarting `mcp_server` clears codes and tokens, not saved clients.**
   Codes and tokens live in memory, so ChatGPT users sign in again. A client
   someone signed in through is read back from the clients file (ADR-029),
-  so the connector should not have to be created again; that is what a
-  restart cost until then (see [ChatGPT (OAuth)](#chatgpt-oauth)). A client
-  nobody signed in through is lost, and a browser that brings it to
-  `/authorize` gets the page of ADR-030. Claude Desktop is not affected.
+  so the connector does not have to be created again, which is what a
+  restart cost until then. On the evening of 2026-12-30 a restart with
+  a saved client cost one sign-in in production;
+  [ChatGPT (OAuth)](#chatgpt-oauth) says what that one observation does
+  not cover. A client nobody signed in through is lost, and a browser
+  that brings it to `/authorize` gets the page of ADR-030. Claude
+  Desktop is not affected.
 - **`mcp_server_state` is the only writable mount of `mcp_server`.** The
   named volume is mounted at `/app/state` and holds one file,
   `oauth_clients.json` (`OAUTH_CLIENTS_FILE`), plus `oauth_clients.json.tmp`
   for the instant of a write; the server removes anything it finds under
   that second name. Compose creates the volume, so nothing has to exist
-  beforehand, unlike the two bind-mounted files. The server writes the
-  file with mode 600, through the temporary file and a rename; the rename
-  is seen because the mount is a directory, not a single file as above.
+  beforehand, unlike the two bind-mounted files: the evening deploy of
+  2026-12-30 created it, as `app_mcp_server_state`, with no Ansible task
+  for it. The server writes the file with mode 600, through the
+  temporary file and a rename; the rename is seen because the mount is a
+  directory, not a single file as above. In production that day the file
+  had mode 600, was owned by root and had no temporary file beside it; a
+  registration alone had left the directory empty.
   The file holds client secrets as the SDK issued them and must never be
   copied into the repository. In the log,
   `Client kept across restarts client=<id>` means the file was written at
@@ -633,7 +687,8 @@ written; it rests on reading the template. The play runs `nginx -t`.
   library and recreated the indexer too. Qdrant and Dozzle, which use
   published images, were not touched. The indexer kept its state because it
   lives in a volume. Since ADR-028 a rebuild installs the pinned versions,
-  but it can still recreate both containers.
+  but it can still recreate both containers: the evening deploy of
+  2026-12-30 changed no indexer code and recreated the indexer too.
 - **`constraints.txt` is copied first in both Dockerfiles.** Changing any
   pin therefore rebuilds both images, even for a package only one of them
   uses.

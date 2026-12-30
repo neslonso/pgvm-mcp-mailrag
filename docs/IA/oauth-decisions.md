@@ -75,7 +75,7 @@ approval. Not every `D-xx` was the owner's own choice:
 | ID | Decision | In the code |
 |----|----------|-------------|
 | D-01 | `secrets.token_urlsafe(32)` for every opaque value: access tokens, refresh tokens, authorization codes and client secrets. 43 characters, 256 bits | As written for tokens and codes. Not for client secrets in production: the SDK generates the client ID with `uuid4()` and the secret with `secrets.token_hex(32)`, and the store's own `register_client()` is used only by tests |
-| D-02 | Lazy expiry: check the TTL on read and return `None` if expired. No background cleanup, because volume is low and a restart clears memory anyway | As written for codes and tokens. Since ADR-029 a restart no longer clears the clients someone signed in through; their 365-day rule is applied the same lazy way, on read, at load and before each write |
+| D-02 | Lazy expiry: check the TTL on read and return `None` if expired. No background cleanup, because volume is low and a restart clears memory anyway | As written for codes and tokens. Since ADR-029 a restart no longer clears the clients someone signed in through, as one restart in production showed on 2026-12-30; their 365-day rule is applied the same lazy way, on read, at load and before each write |
 | D-03 | TTLs as constants: authorization code 10 min (the OAuth convention for a short, single-use code), access token 1 h (a balance of security and convenience), refresh token 24 h. Not configurable by environment (deferred as `HARD-02`) | As written. The research had recommended 7 days for the refresh token; why 24 h was adopted is not recorded |
 | D-04 | No locking. FastMCP runs a single-threaded event loop and dict operations are atomic | As written. The clients file of ADR-029 is written from that same loop, one write at a time, with no lock. It relies on there being a single server process |
 | D-05 | Store the SDK's own types. Tokens were to be custom dataclasses | Differs: tokens are stored as the SDK's `AccessToken` and `RefreshToken` directly. They already have exactly the fields needed, and a custom layer would add a conversion step and a chance of mismatched fields. The store never builds an `OAuthToken`; the provider does that at exchange time |
@@ -204,13 +204,14 @@ D-01 because `main.py` already created the verifier that way.
 
 Added by ADR-029, after this phase: the named volume `mcp_server_state`,
 mounted at `/app/state`, holds the clients file. Until then `mcp_server` had
-only read-only mounts.
+only read-only mounts. Compose created the volume in production on the
+evening deploy of 2026-12-30.
 
 ## Phase 7: Nginx
 
 | ID | Decision | In the code |
 |----|----------|-------------|
-| D-01 | One regex location for `/authorize`, `/token`, `/register`, `/revoke` | As written. Since ADR-030 one answer of `/authorize` is an HTML page; the location did not change |
+| D-01 | One regex location for `/authorize`, `/token`, `/register`, `/revoke` | As written. Since ADR-030 one answer of `/authorize` is an HTML page; the location did not change, and the page reached a browser through it in production on 2026-12-30 |
 | D-02 | `/login` has its own location, because it serves HTML and might need its own cache directives | As written. No cache directive was ever added |
 | D-03 | One prefix location `/.well-known/` for both metadata endpoints | As written |
 | D-04 | New locations use the same proxy settings as `/mcp` | As written, without the long read timeout |
