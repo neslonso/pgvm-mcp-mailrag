@@ -4,7 +4,7 @@ Requirement IDs appear in code comments, test names and `zz-tools/test-oauth.sh`
 This file says what each one asks for and whether the code meets it.
 
 Status was checked by reading the code on 2026-12-22. Both unit test suites
-pass (91 tests in `app/mcp_server/tests` since 2026-12-29, 46 in
+pass (148 tests in `app/mcp_server/tests` since 2026-12-30, 46 in
 `app/shared/tests`). "Not
 verified" means it needs a live deployment to check.
 
@@ -124,17 +124,18 @@ status below is the real one.
 | PROV-05 | `exchange_authorization_code()` returns access and refresh tokens | Met |
 | PROV-06 | `exchange_refresh_token()` rotates tokens | Partial. Rotation works since 2026-12-29, is tested through the SDK's `/token` handler and was seen working with ChatGPT in production that day. The `resource` value is still dropped on refresh, see [backlog.md](backlog.md) |
 | PROV-07 | `revoke_token()` removes both tokens of a pair | Met |
-| PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider. No test uses a `resource` value |
+| PROV-08 | Authorization codes keep `code_challenge`, `redirect_uri` and `resource` | Met, in `login.py` and the store rather than in the provider. One flow test sends a `resource` value; none asserts that the code keeps it |
 
 ### LOGIN: login flow (`login.py`, `templates/login.html`)
 
 | ID | Requirement | Status |
 |----|-------------|--------|
 | LOGIN-01 | Login form at `/login`, a Jinja2 template with username and password | Met. Never looked at in a browser on record |
-| LOGIN-02 | The form shows the client name and requested scopes | Met |
+| LOGIN-02 | The form shows the client name and requested scopes | Met. Only a registered client reaches the form (`LOGIN-06`); one registered without a name is shown by its ID |
 | LOGIN-03 | Inline error on failed authentication | Met in tests. Not checked in a browser |
 | LOGIN-04 | On success, create a code and redirect with `code` and `state` | Met |
 | LOGIN-05 | OAuth parameters survive the form submission | Met by reading the code. The tests cover five of the seven parameters; see [backlog.md](backlog.md#test-gaps) |
+| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. Added after the fact; it was not in the original planning. Tested in-process only, see [backlog.md](backlog.md) |
 
 ### WIRE: FastMCP integration (`main.py`)
 

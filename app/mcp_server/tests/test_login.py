@@ -1,4 +1,4 @@
-"""Unit tests for the login flow (LOGIN-01 through LOGIN-05)."""
+"""Unit tests for the login flow (LOGIN-01 through LOGIN-06)."""
 
 from __future__ import annotations
 
@@ -27,11 +27,13 @@ def login_app(tmp_path, store):
     users_file.write_text(json.dumps({"testuser": {"password_hash": hashed}}))
     users = OAuthUsers(users_file=str(users_file))
 
-    # Register a test client
+    # Register a test client. The provider gives every registered client
+    # the scope "read" (PROV-03); the store alone does not, so set it here.
     client_info = OAuthClientInformationFull(
         client_id="placeholder",
         client_name="Test App",
         redirect_uris=["https://example.com/callback"],
+        scope="read",
     )
     client = store.register_client(client_info)
 
@@ -90,14 +92,6 @@ def test_get_shows_error_message(login_app):
     resp = login_app["client"].get("/login", params=params)
     assert resp.status_code == 200
     assert "Invalid credentials" in resp.text
-
-
-def test_get_unknown_client_shows_client_id(login_app):
-    """LOGIN-02 fallback: unknown client_id shown as-is."""
-    params = _oauth_params(login_app["registered_client"])
-    params["client_id"] = "unknown-id-xyz"
-    resp = login_app["client"].get("/login", params=params)
-    assert "unknown-id-xyz" in resp.text
 
 
 def test_post_success_redirects_with_code(login_app):
@@ -162,3 +156,194 @@ def test_post_parses_redirect_uri_provided_explicitly(login_app):
     auth_code = login_app["store"].get_authorization_code(code)
     assert auth_code is not None
     assert auth_code.redirect_uri_provided_explicitly is False
+
+
+class TestLoginRequestValidation:
+    """/login checks its OAuth parameters as /authorize does (LOGIN-06).
+
+    The parameters arrive in the query string and /login can be requested
+    directly, so each test sends a request that /authorize would refuse.
+    """
+
+    CREDENTIALS = {"username": "testuser", "password": "testpass"}
+
+    def _assert_rejected(self, login_app, resp):
+        """A refused request gets the 400 page and creates no code."""
+        assert resp.status_code == 400
+        assert "Sign-in link not valid" in resp.text
+        assert "<form" not in resp.text
+        assert "location" not in resp.headers
+        assert login_app["store"]._auth_codes == {}
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    def test_unregistered_client_is_refused(self, login_app, method):
+        """A client_id that was never registered gets no form and no code."""
+        params = _oauth_params(login_app["registered_client"])
+        params["client_id"] = "unknown-id-xyz"
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    def test_refusal_page_repeats_nothing_from_the_request(self, login_app, method):
+        """The 400 page shows no value taken from the query string."""
+        params = _oauth_params(login_app["registered_client"])
+        params["client_id"] = "unknown-id-xyz"
+        params["scope"] = "marker-scope"
+        params["state"] = "marker-state"
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 400
+        for marker in ("unknown-id-xyz", "marker-scope", "marker-state"):
+            assert marker not in resp.text
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    @pytest.mark.parametrize(
+        "redirect_uri",
+        [
+            "https://other.example.net/callback",
+            "https://example.com/callback/extra",
+            "https://example.com/callback?next=1",
+            "https://example.com.other.example.net/callback",
+            "http://example.com/callback",
+            "not a url",
+            "",
+        ],
+    )
+    def test_redirect_uri_not_registered_is_refused(
+        self, login_app, method, redirect_uri,
+    ):
+        """A redirect URI the client did not register gets no code."""
+        params = _oauth_params(login_app["registered_client"])
+        params["redirect_uri"] = redirect_uri
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    def test_missing_redirect_uri_is_refused(self, login_app, method):
+        """authorize() always sends redirect_uri, so its absence is an error."""
+        params = _oauth_params(login_app["registered_client"])
+        del params["redirect_uri"]
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    @pytest.mark.parametrize("scope", ["admin", "read admin", "read  read", "READ"])
+    def test_scope_not_registered_is_refused(self, login_app, method, scope):
+        """A scope the client was not registered with gets no code."""
+        params = _oauth_params(login_app["registered_client"])
+        params["scope"] = scope
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    def test_missing_code_challenge_is_refused(self, login_app, method):
+        """Without a PKCE challenge the code could never be exchanged."""
+        params = _oauth_params(login_app["registered_client"])
+        del params["code_challenge"]
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+
+    def test_invalid_request_is_refused_before_the_password_check(self, login_app):
+        """A wrong password on an invalid request gets 400, not the retry redirect."""
+        params = _oauth_params(login_app["registered_client"])
+        params["redirect_uri"] = "https://other.example.net/callback"
+        resp = login_app["client"].post(
+            "/login",
+            params=params,
+            data={"username": "testuser", "password": "wrong"},
+        )
+        self._assert_rejected(login_app, resp)
+
+    def test_code_keeps_the_validated_values(self, login_app):
+        """The code carries the registered client, redirect URI and scopes."""
+        registered = login_app["registered_client"]
+        resp = login_app["client"].post(
+            "/login", params=_oauth_params(registered), data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 302
+        location = urlparse(resp.headers["location"])
+        assert f"{location.scheme}://{location.netloc}{location.path}" == (
+            "https://example.com/callback"
+        )
+        auth_code = login_app["store"].get_authorization_code(
+            parse_qs(location.query)["code"][0],
+        )
+        assert auth_code.client_id == registered.client_id
+        assert str(auth_code.redirect_uri) == "https://example.com/callback"
+        assert auth_code.scopes == ["read"]
+        assert auth_code.code_challenge == "test-challenge-value"
+
+    def test_request_without_scope_gets_a_code_with_no_scopes(self, login_app):
+        """/authorize accepts a request without scope, and so does /login."""
+        params = _oauth_params(login_app["registered_client"])
+        del params["scope"]
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 302
+        code = parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+        assert login_app["store"].get_authorization_code(code).scopes == []
+
+    def test_redirect_uses_the_registered_spelling_of_the_uri(self, login_app):
+        """An equivalent spelling is accepted; the redirect uses the registered one."""
+        params = _oauth_params(login_app["registered_client"])
+        params["redirect_uri"] = "HTTPS://EXAMPLE.COM:443/callback"
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 302
+        assert resp.headers["location"].startswith("https://example.com/callback?code=")
+
+    def test_empty_scope_counts_as_no_scope(self, login_app):
+        """An empty scope parameter gives a code with no scopes, like none at all."""
+        params = _oauth_params(login_app["registered_client"])
+        params["scope"] = ""
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 302
+        code = parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+        assert login_app["store"].get_authorization_code(code).scopes == []
+
+    @pytest.mark.parametrize("scope", ["read ", " read", "read\n"])
+    def test_stray_whitespace_never_becomes_a_scope(self, login_app, scope):
+        """A client registered with untidy scope text still gets clean scopes."""
+        untidy = login_app["store"].register_client(
+            OAuthClientInformationFull(
+                client_id="placeholder",
+                redirect_uris=["https://example.com/callback"],
+                scope=scope,
+            ),
+        )
+        params = _oauth_params(untidy)
+        params["scope"] = scope
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+        assert resp.status_code == 302
+        code = parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+        assert login_app["store"].get_authorization_code(code).scopes == ["read"]
+
+    def test_client_without_a_name_is_shown_by_its_id(self, login_app):
+        """LOGIN-02 fallback: a registered client with no name shows its ID."""
+        unnamed = login_app["store"].register_client(
+            OAuthClientInformationFull(
+                client_id="placeholder",
+                redirect_uris=["https://example.com/callback"],
+                scope="read",
+            ),
+        )
+        resp = login_app["client"].get("/login", params=_oauth_params(unnamed))
+        assert resp.status_code == 200
+        assert f"{unnamed.client_id} is requesting access" in resp.text

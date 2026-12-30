@@ -143,6 +143,11 @@ Against the deployed server:
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
 - That a 401 makes ChatGPT start the flow again after a restart.
+- That ChatGPT still completes the flow now that `/login` checks its
+  parameters (`LOGIN-06`, 2026-12-30). The tests send to `/authorize` what
+  ChatGPT was seen to send, in-process. Its registration body was never
+  logged, so the tests try a public and a confidential registration. No
+  real client has gone through it.
 
 On real data:
 
@@ -231,21 +236,21 @@ suggestion when the question was raised.
 - No test covers the mail pipeline end to end, and none runs against a real
   IMAP server, although that was promised from an early phase. The
   reconciliation stub's TODO waits for exactly that.
-- OAuth, in general: only the refresh tests (`TestRefreshOverHttp`) go
-  through the SDK's `/register`, `/authorize`, `/token` and `/mcp`, and
-  only on the path where everything succeeds. The scope default for
-  clients registered without scopes is exercised there as a side effect,
-  with no assertion of its own. A 401 is checked only for an access token
-  replaced by a refresh. No test of PKCE rejection, of `/revoke` over HTTP
-  or of a client registered with `token_endpoint_auth_method: none`.
-- OAuth, the login form: no test sends `resource`; the failure redirect is
-  checked for five parameters, not for `resource` or
-  `redirect_uri_provided_explicitly`; the form's `action` URL is never
-  inspected; no test checks that a hostile client name is escaped. Those two
-  parameters are the ones whose loss breaks the token exchange.
+- OAuth, in general: only the refresh tests (`TestRefreshOverHttp`) and
+  the registration tests (`TestDynamicRegistrationOverHttp`) go through
+  the SDK's `/register`, `/authorize`, `/token` and `/mcp`, and almost only
+  on paths where everything succeeds. The scope default for clients
+  registered without scopes is asserted only on refreshed tokens. A 401
+  is checked only for an access token replaced by a refresh. No test of
+  PKCE rejection or of `/revoke` over HTTP.
+- OAuth, the login form: one flow test sends `resource` but none asserts
+  that the code keeps it, and losing it in the failure redirect would go
+  unnoticed. Losing `redirect_uri_provided_explicitly` there is caught
+  since 2026-12-30 by the flows that retry after a wrong password. The
+  form's `action` URL is never inspected; no test checks that a hostile
+  client name is escaped.
 - OAuth, the provider: no test checks that the `authorize()` URL carries
-  `redirect_uri_provided_explicitly`, `scope` or `resource`, and no test
-  anywhere uses a `resource` other than `None`.
+  `redirect_uri_provided_explicitly`, `scope` or `resource`.
 - `zz-tools/hash-password` has no automated test.
 
 Running the suites without a system Python:

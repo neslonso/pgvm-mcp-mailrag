@@ -200,6 +200,7 @@ class TestFullOAuthFlow:
             client_id="placeholder",
             client_name="Flow Test",
             redirect_uris=["https://httpbin.org/get"],
+            scope="read",
         )
         registered = store.register_client(client_info)
 
@@ -277,6 +278,7 @@ class TestFullOAuthFlow:
             client_id="placeholder",
             client_name="Flow Test Bad",
             redirect_uris=["https://httpbin.org/get"],
+            scope="read",
         )
         registered = store.register_client(client_info)
 
@@ -317,6 +319,7 @@ class TestFullOAuthFlow:
             client_id="placeholder",
             client_name="Flow Test PKCE",
             redirect_uris=["https://httpbin.org/get"],
+            scope="read",
         )
         registered = store.register_client(client_info)
 
@@ -411,3 +414,262 @@ class TestRefreshOverHttp:
 
         assert response.status_code == 200, response.text
 
+
+def _connect(
+    http_client: TestClient,
+    registration: dict,
+    authorize_params: dict,
+    wrong_password_first: bool = False,
+) -> tuple[dict, dict]:
+    """Register a client and run authorize, login and code exchange.
+
+    Unlike _obtain_tokens, the caller chooses what the client registers
+    and what it sends to /authorize, and the client may have no secret.
+
+    Returns:
+        The registration response and the token response.
+    """
+    response = http_client.post("/register", json=registration)
+    assert response.status_code == 201, response.text
+    registered = response.json()
+
+    verifier, challenge = generate_pkce_pair()
+    authorize = http_client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": registered["client_id"],
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "s-dcr",
+            **authorize_params,
+        },
+    )
+    assert authorize.status_code == 302, authorize.text
+    login_url = urlparse(authorize.headers["location"])
+    assert login_url.path == "/login"
+    login_path = f"{login_url.path}?{login_url.query}"
+
+    form = http_client.get(login_path)
+    assert form.status_code == 200, form.text
+    if wrong_password_first:
+        failed = http_client.post(
+            login_path,
+            data={"username": "testuser", "password": "wrong"},
+        )
+        assert failed.status_code == 303
+        login_path = failed.headers["location"]
+        assert http_client.get(login_path).status_code == 200
+
+    login = http_client.post(
+        login_path,
+        data={"username": "testuser", "password": "testpass"},
+    )
+    assert login.status_code == 302, login.text
+    callback = urlparse(login.headers["location"])
+    callback_query = parse_qs(callback.query)
+    assert callback_query["state"] == ["s-dcr"]
+
+    token_request = {
+        "grant_type": "authorization_code",
+        "code": callback_query["code"][0],
+        "code_verifier": verifier,
+        "client_id": registered["client_id"],
+    }
+    if "redirect_uri" in authorize_params:
+        token_request["redirect_uri"] = authorize_params["redirect_uri"]
+    if registered.get("client_secret"):
+        token_request["client_secret"] = registered["client_secret"]
+    token = http_client.post("/token", data=token_request)
+    assert token.status_code == 200, token.text
+    return registered, token.json()
+
+
+# Shapes of dynamically registered clients. The first sends to /authorize
+# what a hosted assistant was seen to send to the deployed server
+# (technical-notes.md, "ChatGPT (OAuth)"). Its registration body was never
+# logged, so a public and a confidential registration are both tried. The
+# host names are placeholders.
+_HOSTED_REDIRECT = "https://assistant.example.com/connector/oauth/AbC123_x-9"
+_DCR_CLIENTS = {
+    "hosted, public client, no scope registered": (
+        {
+            "client_name": "Hosted Assistant",
+            "redirect_uris": [_HOSTED_REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+        {
+            "redirect_uri": _HOSTED_REDIRECT,
+            "scope": "read",
+            "resource": f"{SERVER_URL}/",
+            "ui_locales": "en-US",
+        },
+    ),
+    "hosted, confidential client, scope registered": (
+        {
+            "client_name": "Hosted Assistant",
+            "redirect_uris": [_HOSTED_REDIRECT],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "scope": "read",
+        },
+        {"redirect_uri": _HOSTED_REDIRECT, "scope": "read"},
+    ),
+    "native client on a loopback port": (
+        {
+            "client_name": "Desktop Client",
+            "redirect_uris": ["http://localhost:33418/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+        {"redirect_uri": "http://localhost:33418/callback", "scope": "read"},
+    ),
+    "redirect URI with a query string": (
+        {
+            "client_name": "Query Client",
+            "redirect_uris": ["https://client.example.com/cb?tenant=a&v=2"],
+        },
+        {
+            "redirect_uri": "https://client.example.com/cb?tenant=a&v=2",
+            "scope": "read",
+        },
+    ),
+    "redirect URI that is only a host": (
+        {
+            "client_name": "Root Client",
+            "redirect_uris": ["https://client.example.com"],
+        },
+        {"redirect_uri": "https://client.example.com", "scope": "read"},
+    ),
+    "one of several registered redirect URIs": (
+        {
+            "client_name": "Two URIs",
+            "redirect_uris": [
+                "https://client.example.com/a",
+                "https://client.example.com/b",
+            ],
+        },
+        {"redirect_uri": "https://client.example.com/b", "scope": "read"},
+    ),
+    "no redirect_uri sent to /authorize": (
+        {
+            "client_name": "Implicit Redirect",
+            "redirect_uris": [REDIRECT_URI],
+        },
+        {"scope": "read"},
+    ),
+    "no scope sent to /authorize": (
+        {
+            "client_name": "No Scope",
+            "redirect_uris": [REDIRECT_URI],
+        },
+        {"redirect_uri": REDIRECT_URI},
+    ),
+}
+
+
+class TestDynamicRegistrationOverHttp:
+    """Clients that register themselves still complete the flow (LOGIN-06).
+
+    Each case goes through the SDK's /register, /authorize and /token, so
+    it shows that /login accepts what /authorize accepted for that client.
+    """
+
+    @pytest.mark.parametrize("case", list(_DCR_CLIENTS))
+    def test_registered_client_gets_a_working_token(self, http_client, case):
+        """Register, authorize, log in, exchange the code and call /mcp."""
+        registration, authorize_params = _DCR_CLIENTS[case]
+
+        _, token = _connect(http_client, registration, authorize_params)
+
+        assert _mcp_initialize_status(http_client, token["access_token"]) == 200
+
+    @pytest.mark.parametrize("case", list(_DCR_CLIENTS))
+    def test_flow_survives_a_wrong_password(self, http_client, case):
+        """The retry after a failed login still carries valid parameters."""
+        registration, authorize_params = _DCR_CLIENTS[case]
+
+        _, token = _connect(
+            http_client, registration, authorize_params, wrong_password_first=True,
+        )
+
+        assert _mcp_initialize_status(http_client, token["access_token"]) == 200
+
+    def test_public_client_can_refresh(self, http_client):
+        """A client registered without a secret refreshes its token."""
+        registration, authorize_params = _DCR_CLIENTS[
+            "hosted, public client, no scope registered"
+        ]
+        registered, token = _connect(http_client, registration, authorize_params)
+        assert "client_secret" not in registered
+
+        response = http_client.post(
+            "/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token["refresh_token"],
+                "client_id": registered["client_id"],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["scope"] == "read"
+
+    def test_login_redirect_lands_on_the_registered_uri(self, http_client):
+        """The login redirect lands on the URI the client registered."""
+        registration, authorize_params = _DCR_CLIENTS[
+            "hosted, public client, no scope registered"
+        ]
+        registered = http_client.post("/register", json=registration).json()
+        _, challenge = generate_pkce_pair()
+        authorize = http_client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": registered["client_id"],
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                **authorize_params,
+            },
+        )
+        login_url = urlparse(authorize.headers["location"])
+
+        login = http_client.post(
+            f"{login_url.path}?{login_url.query}",
+            data={"username": "testuser", "password": "testpass"},
+        )
+
+        assert login.headers["location"].startswith(f"{_HOSTED_REDIRECT}?code=")
+
+    def test_login_of_one_client_cannot_use_another_clients_redirect_uri(
+        self, http_client,
+    ):
+        """A registered client is held to its own redirect URIs at /login."""
+        first = http_client.post(
+            "/register",
+            json={"client_name": "First", "redirect_uris": [REDIRECT_URI]},
+        ).json()
+        http_client.post(
+            "/register",
+            json={
+                "client_name": "Second",
+                "redirect_uris": ["https://second.example.net/callback"],
+            },
+        )
+        _, challenge = generate_pkce_pair()
+
+        login = http_client.post(
+            "/login",
+            params={
+                "client_id": first["client_id"],
+                "redirect_uri": "https://second.example.net/callback",
+                "code_challenge": challenge,
+                "scope": "read",
+                "redirect_uri_provided_explicitly": "true",
+            },
+            data={"username": "testuser", "password": "testpass"},
+        )
+
+        assert login.status_code == 400
+        assert "location" not in login.headers

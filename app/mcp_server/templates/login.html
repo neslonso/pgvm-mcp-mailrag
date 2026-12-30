@@ -60,6 +60,13 @@
 </head>
 <body>
     <div class="card">
+        {% if invalid_request %}
+        <h1>Sign-in link not valid</h1>
+        <p class="meta">
+            This sign-in request is not valid or is no longer current.
+            Go back to the application you were connecting and start again.
+        </p>
+        {% else %}
         <h1>Sign In</h1>
         <p class="meta">
             {{ client_name }} is requesting access{% if scopes %}: {{ scopes | join(", ") }}{% endif %}
@@ -78,6 +85,7 @@
 
             <button type="submit">Sign In</button>
         </form>
+        {% endif %}
     </div>
 </body>
 </html>

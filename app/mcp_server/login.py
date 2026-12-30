@@ -9,6 +9,12 @@ from urllib.parse import urlencode
 from jinja2 import Environment, FileSystemLoader
 from mcp.server.auth.provider import construct_redirect_uri
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    InvalidScopeError,
+    OAuthClientInformationFull,
+)
+from pydantic import AnyUrl, TypeAdapter, ValidationError
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 
@@ -22,6 +28,11 @@ _jinja_env = Environment(
     loader=FileSystemLoader(str(TEMPLATES_DIR)),
     autoescape=True,
 )
+_URL_ADAPTER = TypeAdapter(AnyUrl)
+
+
+class _InvalidLoginRequest(Exception):
+    """The OAuth parameters of a /login request would not pass /authorize."""
 
 
 def register_login_routes(
@@ -38,15 +49,72 @@ def register_login_routes(
         return await _handle_post(request, store, users)
 
 
+def _validate_oauth_params(
+    request: Request,
+    store: OAuthStore,
+) -> tuple[OAuthClientInformationFull, str, list[str]]:
+    """Check the OAuth parameters the way the SDK's /authorize handler does.
+
+    The parameters travel in the query string (D-06) and /login can be
+    requested without going through /authorize, so they are checked again
+    here, against the same registered client and with the same SDK methods
+    (LOGIN-06).
+
+    Returns:
+        The registered client, the redirect URI as registered and the scopes.
+
+    Raises:
+        _InvalidLoginRequest: a parameter is missing or does not belong to
+            the client. The message names the parameter, for the log.
+    """
+    params = request.query_params
+
+    client = store.get_client(params.get("client_id", ""))
+    if client is None:
+        raise _InvalidLoginRequest("client_id")
+
+    try:
+        redirect_uri = client.validate_redirect_uri(
+            _URL_ADAPTER.validate_python(params.get("redirect_uri", "")),
+        )
+    except (ValidationError, InvalidRedirectUriError) as exc:
+        raise _InvalidLoginRequest("redirect_uri") from exc
+
+    if not params.get("code_challenge"):
+        raise _InvalidLoginRequest("code_challenge")
+
+    scope = params.get("scope", "")
+    try:
+        client.validate_scope(scope or None)
+    except InvalidScopeError as exc:
+        raise _InvalidLoginRequest("scope") from exc
+
+    # Split on any whitespace, so a stray space never becomes an empty scope
+    return client, str(redirect_uri), scope.split()
+
+
+def _invalid_request_response(request: Request, reason: str) -> HTMLResponse:
+    """Answer 400 with a page that repeats nothing from the request."""
+    log.warning(
+        "Login request rejected method=%s invalid=%s",
+        request.method,
+        reason,
+    )
+    template = _jinja_env.get_template("login.html")
+    return HTMLResponse(template.render(invalid_request=True), status_code=400)
+
+
 def _handle_get(request: Request, store: OAuthStore) -> HTMLResponse:
     """Render the Jinja2 login form with OAuth context."""
-    client_id = request.query_params.get("client_id", "")
-    scope = request.query_params.get("scope", "")
+    try:
+        client, _, scopes = _validate_oauth_params(request, store)
+    except _InvalidLoginRequest as exc:
+        return _invalid_request_response(request, str(exc))
+
     error = request.query_params.get("error")
 
-    # Look up client name for display (LOGIN-02)
-    client = store.get_client(client_id)
-    client_name = client.client_name if client and client.client_name else client_id
+    # Client name for display (LOGIN-02)
+    client_name = client.client_name or client.client_id
 
     # Build form action URL with OAuth params (D-06)
     oauth_params = {
@@ -59,7 +127,7 @@ def _handle_get(request: Request, store: OAuthStore) -> HTMLResponse:
     html = template.render(
         action_url=action_url,
         client_name=client_name,
-        scopes=scope.split() if scope else [],
+        scopes=scopes,
         error=error,
     )
     return HTMLResponse(html)
@@ -69,18 +137,20 @@ async def _handle_post(
     request: Request,
     store: OAuthStore,
     users: OAuthUsers,
-) -> RedirectResponse:
+) -> HTMLResponse | RedirectResponse:
     """Validate credentials, generate auth code or redirect with error."""
+    # Check the OAuth params from the query string before the password (D-06)
+    try:
+        client, redirect_uri, scopes = _validate_oauth_params(request, store)
+    except _InvalidLoginRequest as exc:
+        return _invalid_request_response(request, str(exc))
+
     form = await request.form()
     username = str(form.get("username", ""))
     password = str(form.get("password", ""))
 
-    # Read OAuth params from query string (D-06)
-    client_id = request.query_params.get("client_id", "")
-    redirect_uri = request.query_params.get("redirect_uri", "")
-    code_challenge = request.query_params.get("code_challenge", "")
+    code_challenge = request.query_params["code_challenge"]
     state = request.query_params.get("state")
-    scope = request.query_params.get("scope", "")
     resource = request.query_params.get("resource")
     redirect_uri_provided = (
         request.query_params.get("redirect_uri_provided_explicitly", "false").lower()
@@ -98,9 +168,8 @@ async def _handle_post(
         )
 
     # Generate authorization code (Phase 1)
-    scopes = scope.split() if scope else []
     auth_code = store.create_authorization_code(
-        client_id=client_id,
+        client_id=client.client_id,
         code_challenge=code_challenge,
         redirect_uri=redirect_uri,
         redirect_uri_provided_explicitly=redirect_uri_provided,
@@ -114,5 +183,5 @@ async def _handle_post(
         code=auth_code.code,
         state=state,
     )
-    log.info("Login success for client %s, redirecting", client_id)
+    log.info("Login success for client %s, redirecting", client.client_id)
     return RedirectResponse(url=redirect_url, status_code=302)

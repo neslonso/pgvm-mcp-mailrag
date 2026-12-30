@@ -34,7 +34,7 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
 | Client authentication at `/token`, by `client_secret_post` or `client_secret_basic` | Stores the client the SDK hands over |
 | CORS with a wildcard origin on the token, register, revoke and both metadata endpoints. Deliberately not on `/authorize` | Nothing |
 | Authorization-code expiry check | Sets `expires_at` when creating the code |
-| Redirect URI validation at `/authorize` | Stores the redirect URIs from registration |
+| Redirect URI validation at `/authorize` | Stores the redirect URIs from registration, and checks them again at `/login` (`LOGIN-06`) |
 | Generates `client_id` (a UUID4) on registration, and a `client_secret` unless the client asked for `token_endpoint_auth_method: none` | Saves the client as received |
 | Checks that a code or token belongs to the calling client, at `/token` and `/revoke` | Nothing. The provider's `load_authorization_code()` and `load_refresh_token()` ignore their `client` argument, and `revoke_token()` trusts the object it is given |
 | Accepts only `S256` as `code_challenge_method` at `/authorize`, and does not pass the method on | Nothing. There is no method to store or forward |
@@ -137,7 +137,7 @@ The CORS exists for browser-based clients such as MCP Inspector.
   token carries `read`: the shared-secret token does, and so does an OAuth
   token whose client sent `scope=read` to `/authorize`. A client that sends no
   `scope` there gets tokens with an empty scope list, because the login
-  handler copies the scopes from the query string. Setting
+  handler gives the code the scopes of the request and nothing more. Setting
   `required_scopes=["read"]` would reject those tokens with a 403.
 - **`scopes_supported` is missing from the protected-resource metadata.** The
   SDK fills it from `required_scopes`. Only the authorization-server metadata
@@ -180,7 +180,8 @@ prefix location covers either form.
   FastMCP instance as `main.py` does: a wrong PKCE verifier got `invalid_grant`,
   and the refresh grant reproduced the signature defect that was open then.
   Since 2026-12-29 the `http_client` fixture in `test_oauth_flow.py` builds
-  the app this way and `TestRefreshOverHttp` uses it. With a valid token,
+  the app this way; `TestRefreshOverHttp` and, since 2026-12-30,
+  `TestDynamicRegistrationOverHttp` use it. With a valid token,
   `/mcp` answers 200 to an `initialize` request that carries
   `Accept: application/json, text/event-stream`, 406 without that header,
   and 401 to a token that is unknown or was replaced.
@@ -221,10 +222,32 @@ prefix location covers either form.
 - **303 for the failure redirect, 302 for success.** After a POST, 303 forces
   the browser to switch to GET. A 302 lets some clients repeat the POST and
   resend the credentials.
-- **Autoescape must stay on.** The form shows text an outsider controls. The
-  client name comes from dynamic registration. The scopes come straight from
-  the `/login` query string, and so does the name when the `client_id` is not
-  registered: the raw `client_id` is shown instead.
+- **Autoescape must stay on.** The form shows text an outsider controls: the
+  client name comes from dynamic registration, which is open to anyone. The
+  scopes are shown only after they passed the check below, and the 400 page
+  shows nothing taken from the request.
+- **`/login` repeats the checks of `/authorize`** (`LOGIN-06`). It loads the
+  client from the store and calls the same SDK methods the `/authorize`
+  handler calls, `validate_redirect_uri()` and `validate_scope()`, so the two
+  agree about client, redirect URI and scope: whatever `/authorize` let
+  through, `/login` accepts. The one exception is an empty `code_challenge`,
+  which `/authorize` passes on and `/login` refuses; such a code could never
+  be exchanged. An empty `scope` counts as none, and the code keeps the
+  scopes split on any whitespace, as before the check existed, so untidy
+  scope text cannot store an empty scope. `state`, `resource` and
+  `redirect_uri_provided_explicitly` are used as they arrive, as they would
+  be from `/authorize`. Three consequences:
+  - `validate_scope()` refuses every scope for a client whose `scope` is
+    empty. Clients that come through `/register` always have one, because the
+    provider's `register_client()` assigns `read`. The store's own
+    `register_client()`, used only by tests, does not, so a test that goes to
+    `/login` without the provider must set `scope="read"` on its client.
+  - The redirect uses the URI the SDK method returns, not the text from the
+    query string. For a request that came from `/authorize` the two are the
+    same string.
+  - A login page left open while `mcp_server` restarts gets the 400 page when
+    submitted, because registered clients live in memory. Before, the form
+    was accepted and the failure came later, at `/token`.
 - **Jinja2 was chosen** because autoescaping comes for free, it needs no
   frontend build, and it was already familiar from the Ansible templates.
   Building the HTML with f-strings was rejected as unescaped and error-prone;

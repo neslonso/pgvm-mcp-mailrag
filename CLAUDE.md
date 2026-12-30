@@ -185,7 +185,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
   datetime index on `date`; full-text indexes on `from`, `subject`, `to`.
 - **Infrastructure:** Terraform with `bpg/proxmox`, Ansible, Nginx with
   Let's Encrypt, Debian 12, Docker Compose.
-- **Tests:** pytest. 46 tests in `app/shared/tests`, 91 in
+- **Tests:** pytest. 46 tests in `app/shared/tests`, 148 in
   `app/mcp_server/tests`.
 
 ## Configuration
@@ -298,8 +298,9 @@ accepts it if it equals `MCP_API_KEY`, or if it is a live OAuth access token.
 The OAuth flow for ChatGPT: the client registers itself at `/register`; the
 SDK validates `/authorize` and calls `OAuthProvider.authorize()`, which
 redirects to `/login` with the OAuth parameters in the query string; the
-login handler checks the password and redirects back with an authorization
-code; the SDK verifies PKCE at `/token` and the provider issues the tokens.
+login handler checks those parameters again, then the password, and
+redirects back with an authorization code; the SDK verifies PKCE at `/token`
+and the provider issues the tokens.
 The SDK serves every endpoint except `/login`.
 
 ### Deployment

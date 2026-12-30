@@ -31,8 +31,11 @@ checks a username and password against a JSON file and is used only by the
 login routes. The SDK serves `/authorize`, `/token`, `/register`, `/revoke`
 and the metadata endpoints; the project adds only `/login`. `authorize()`
 redirects the browser to `/login` with every OAuth parameter in the query
-string, so the server keeps no session. After a successful login the handler
-stores an authorization code and redirects to the client.
+string, so the server keeps no session. `/login` can also be requested
+directly, so the handler checks those parameters again, against the
+registered client, before it shows the form or looks at a password
+(`LOGIN-06`). After a successful login it stores an authorization code and
+redirects to the client.
 
 The research before the work recommended keeping pending authorizations in a
 server-side dictionary keyed by a session token. Its known cost was that
@@ -40,7 +43,11 @@ abandoned flows pile up and need a cleanup after ten minutes. The owner chose
 the stateless query string instead, on the argument that these values
 (`state`, `code_challenge`, `redirect_uri`, `client_id`, `scope`) are public
 by design: they already travel in the browser's URL at `/authorize`. That
-argument is about confidentiality only.
+argument is about confidentiality only. Since 2026-12-30 the second check
+at `/login` holds `client_id`, `redirect_uri` and `scope` to the registered
+client, so a hand-made `/login` URL is worth no more than a hand-made
+`/authorize` URL. `state`, `code_challenge`, `resource` and
+`redirect_uri_provided_explicitly` are still used as sent.
 
 ## Who decided what
 
@@ -144,12 +151,12 @@ scopes. ChatGPT registers without them, and `/authorize` then rejected
 | ID | Decision | In the code |
 |----|----------|-------------|
 | D-01 | A centred card with a shadow on a soft background. No logo, no service name, no branding. The owner removed the identity on purpose; do not add the product name | As written |
-| D-02 | The form shows the requesting client's name and the scopes | As written. For a `client_id` that is not registered it shows the raw ID; the research had offered a generic label or rejecting the request |
+| D-02 | The form shows the requesting client's name and the scopes | As written. Until 2026-12-30 a `client_id` that is not registered was shown as the raw ID; the research had offered a generic label or rejecting the request. Since then the request is rejected with a 400 page that repeats nothing from the URL (`LOGIN-06`). A registered client without a name is shown by its ID |
 | D-03 | `/login` handles GET and POST on the FastMCP app | As written, mounted with `mcp.custom_route()` (phase 5, D-02) |
 | D-04 | Post-Redirect-Get on failure: redirect to `/login?error=invalid_credentials` plus the OAuth parameters | As written |
 | D-05 | This avoids the browser's "resubmit form?" prompt on refresh | As written. Checked only through a test client, never in a browser |
-| D-06 | OAuth parameters travel in the query string of the form's `action`. The POST body holds only username and password | As written |
-| D-07 | On success, create an authorization code in the store and redirect to `redirect_uri` with `code` and `state` | As written |
+| D-06 | OAuth parameters travel in the query string of the form's `action`. The POST body holds only username and password | As written. Since 2026-12-30 GET and POST check them against the registered client before using them (`LOGIN-06`) |
+| D-07 | On success, create an authorization code in the store and redirect to `redirect_uri` with `code` and `state` | As written. The redirect goes to the URI as the client registered it, and the code carries the scopes that passed the check |
 
 Rejected: re-rendering the form on POST with hidden fields, hidden fields in
 general (they would put OAuth parameters next to the credentials), an ASGI
