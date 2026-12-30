@@ -36,9 +36,11 @@ log = logging.getLogger("mcp_server")
 SERVER_URL = os.environ["MCP_SERVER_URL"]
 MCP_HOST = os.getenv("MCP_SERVER_HOST", "0.0.0.0")
 MCP_PORT = int(os.getenv("MCP_SERVER_PORT", "8765"))
+# Where clients that someone signed in through are kept across restarts (ADR-029)
+CLIENTS_FILE = os.getenv("OAUTH_CLIENTS_FILE", "/app/state/oauth_clients.json")
 
 # --- OAuth components (D-01: inline module-level instantiation) ---
-store = OAuthStore()
+store = OAuthStore(clients_file=CLIENTS_FILE)
 users = OAuthUsers()
 provider = OAuthProvider(
     store=store,

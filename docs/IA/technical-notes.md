@@ -31,11 +31,11 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
 |--------------|------------------|
 | PKCE S256 verification at `/token` | Stores `code_challenge` with the authorization code |
 | Both metadata endpoints, from `AuthSettings` | Sets `issuer_url` and `resource_server_url` |
-| Client authentication at `/token`, by `client_secret_post` or `client_secret_basic` | Stores the client the SDK hands over |
+| Client authentication at `/token`, by `client_secret_post` or `client_secret_basic`, comparing the secret with the one it issued | Stores the client the SDK hands over, with the secret as issued |
 | CORS with a wildcard origin on the token, register, revoke and both metadata endpoints. Deliberately not on `/authorize` | Nothing |
 | Authorization-code expiry check | Sets `expires_at` when creating the code |
 | Redirect URI validation at `/authorize` | Stores the redirect URIs from registration, and checks them again at `/login` (`LOGIN-06`) |
-| Generates `client_id` (a UUID4) on registration, and a `client_secret` unless the client asked for `token_endpoint_auth_method: none` | Saves the client as received |
+| Generates `client_id` (a UUID4) on registration, and a `client_secret` unless the client asked for `token_endpoint_auth_method: none` | Saves the client as received: in memory, and on disk from the first sign-in through it (ADR-029) |
 | Checks that a code or token belongs to the calling client, at `/token` and `/revoke` | Nothing. The provider's `load_authorization_code()` and `load_refresh_token()` ignore their `client` argument, and `revoke_token()` trusts the object it is given |
 | Accepts only `S256` as `code_challenge_method` at `/authorize`, and does not pass the method on | Nothing. There is no method to store or forward |
 | 401 with `WWW-Authenticate` on unauthenticated requests | Nothing |
@@ -80,6 +80,14 @@ The CORS exists for browser-based clients such as MCP Inspector.
   2026-12-29, so `/token` answered 500 to every refresh. The SDK calls the
   provider positionally, so a wrong signature shows only at run time;
   `TestProtocolConformance` now compares each method with the protocol.
+- **An unknown client and an unknown token get different answers.** For a
+  client ID the provider does not return, `/token` and `/revoke` answer 401
+  `unauthorized_client` and `/authorize` answers 400 `invalid_request`,
+  "Client ID ... not found", as JSON and without a redirect. For a known
+  client whose refresh token is unknown or expired, `/token` answers 400
+  `invalid_grant`. After a restart a client that was not saved gets the
+  first set and a saved one (ADR-029) gets the second. Read in SDK 1.30.0
+  and seen in-process.
 - **`expires_at` has different types.** `AuthorizationCode.expires_at` is a
   required float; on `AccessToken` and `RefreshToken` it is `int | None`.
 - **`AuthorizationCode` has required fields that are easy to drop:**
@@ -179,16 +187,20 @@ prefix location covers either form.
   deployment. Tried on 2026-12-23 with SDK 1.26.0 and 1.30.0, building the
   FastMCP instance as `main.py` does: a wrong PKCE verifier got `invalid_grant`,
   and the refresh grant reproduced the signature defect that was open then.
-  Since 2026-12-29 the `http_client` fixture in `test_oauth_flow.py` builds
-  the app this way; `TestRefreshOverHttp` and, since 2026-12-30,
-  `TestDynamicRegistrationOverHttp` use it. With a valid token,
-  `/mcp` answers 200 to an `initialize` request that carries
-  `Accept: application/json, text/event-stream`, 406 without that header,
-  and 401 to a token that is unknown or was replaced.
-  When the planning was written this was an open question, and the
+  Since 2026-12-29 `test_oauth_flow.py` builds the app this way, now in
+  `_serve()`, for the `http_client` and `start_server` fixtures;
+  `TestRefreshOverHttp` and, since 2026-12-30,
+  `TestDynamicRegistrationOverHttp` and `TestClientsSurviveARestart` use
+  them. With a valid token, `/mcp` answers 200 to an `initialize` request
+  that carries `Accept: application/json, text/event-stream`, 406 without
+  that header, and 401 to a token that is unknown or was replaced. When
+  the planning was written this was an open question, and the
   provider-level test was chosen without trying it. Use the client as a
-  context manager so the app's lifespan runs. Importing `main.py` itself in a
-  test needs `MCP_SERVER_URL` in the environment.
+  context manager so the app's lifespan runs. Importing `main.py` itself
+  in a test needs `MCP_SERVER_URL` in the environment. Since ADR-029 the
+  import also builds the store on `OAUTH_CLIENTS_FILE`, by default a path
+  inside the container; `test_main.py` puts a store without a file in its
+  place.
 - `test_oauth_flow_invalid_code_verifier` does not test PKCE rejection. The
   provider cannot reject a wrong verifier, since the SDK's `/token` handler
   does that, so the test only checks that the stored challenge is the one
@@ -210,8 +222,10 @@ prefix location covers either form.
   (httpbin.org), so the operator can read the authorization code off the page
   after logging in. The code and `state` therefore reach a third party, the
   procedure depends on that site being up, and each run leaves one more
-  registered client in memory until the next restart. The script has no step
-  for refresh or `/revoke`, and it always registers with the default client
+  registered client in memory until the next restart. A run in which the
+  operator signs in also leaves that client in the clients file until it
+  has gone 365 days unused (ADR-029). The script has no step for refresh
+  or `/revoke`, and it always registers with the default client
   authentication method.
 - MCP Inspector, a browser-based client, can drive the complete flow
   (authorize, login, code, token). It was named in the research as the tool
@@ -246,8 +260,10 @@ prefix location covers either form.
     query string. For a request that came from `/authorize` the two are the
     same string.
   - A login page left open while `mcp_server` restarts gets the 400 page when
-    submitted, because registered clients live in memory. Before, the form
-    was accepted and the failure came later, at `/token`.
+    submitted, if nobody had signed in through that client before: such a
+    client lives in memory only. For a saved client (ADR-029) the form is
+    accepted. Before `LOGIN-06` the form was always accepted and the failure
+    came later, at `/token`.
 - **Jinja2 was chosen** because autoescaping comes for free, it needs no
   frontend build, and it was already familiar from the Ansible templates.
   Building the HTML with f-strings was rejected as unescaped and error-prone;
@@ -328,9 +344,10 @@ The original plan documented this client entry for operators:
 
 The first list is what ChatGPT was seen to do on 2026-12-29, when an
 account connected to the deployed server (SDK 1.30.0); it comes from the MCP
-server's log. The second list was reported by others. The research cited
-OpenAI's Apps SDK authentication guide, its MCP server guide and threads on
-the OpenAI community forum.
+server's log. The next two come from the restart of 2026-12-30 and from the
+Nginx and container logs read that day. The last list was reported by
+others. The research cited OpenAI's Apps SDK authentication guide, its MCP
+server guide and threads on the OpenAI community forum.
 
 Observed on 2026-12-29:
 
@@ -354,26 +371,52 @@ Observed on 2026-12-29:
   ChatGPT sent the refresh grant before calling `/mcp`. There was no 401
   first and no new login.
 
-Observed on 2026-12-30, after a deploy restarted `mcp_server` (from what
-the owner saw in the browser, not from the log):
+Observed on 2026-12-30, after a deploy restarted `mcp_server` (first from
+what the owner saw in the browser, then in the Nginx and container logs):
 
-- ChatGPT asked to reconnect and sent `/authorize` with the client ID it
-  had registered before the restart, a redirect URI under
-  `https://chatgpt.com/connector/oauth/` and the same parameters as on
-  2026-12-29. It did not register again.
-- The server no longer knew that client, so the SDK's `/authorize` answered
-  400 with `invalid_request`, "Client ID ... not found", as JSON in the
-  browser.
+- ChatGPT first sent a refresh to `/token`. The server no longer knew the
+  client, so the answer was 401. Seconds later ChatGPT sent the browser to
+  `/authorize`. So the failed refresh, not a 401 from `/mcp`, is what
+  prompted the reconnect.
+- That `/authorize` carried the client ID registered before the restart, a
+  redirect URI under `https://chatgpt.com/connector/oauth/` and the same
+  parameters as on 2026-12-29. ChatGPT did not register again.
+- The SDK's `/authorize` answered 400 with `invalid_request`, "Client ID
+  ... not found", as JSON in the browser. A second attempt minutes later
+  went the same way, with a `/revoke` in between that also answered 401.
 - Deleting the connector in ChatGPT and creating it again made it register
-  a new client, and the flow completed. So every restart of `mcp_server`
-  costs each ChatGPT user a new connector, not only a new login.
+  a new client, and the flow completed. So until ADR-029 every restart of
+  `mcp_server` cost each ChatGPT user a new connector, not only a new
+  login.
+
+Read in the same logs, which go back to April 2026:
+
+- With the client still known, a refresh that failed with 500 ended in
+  one sign-in. On 2026-12-22, twice, the refresh answered 500 (the defect
+  fixed on 2026-12-29), ChatGPT called `/revoke`, came back to
+  `/authorize` with the same client ID, and one sign-in through the form
+  was enough. It did not register again. On 2026-04-04 the same return to
+  `/authorize` with the same client ID happened twice.
+- A refresh was answered 400 twice, on 2026-04-06 and 2026-12-27. An
+  unknown client gets 401, so the server knew the client both times. No
+  `/authorize` followed either one before the next restart. The log has
+  neither the error code nor a sign that anyone was using ChatGPT then,
+  so it shows nothing about recovery either way.
+- ChatGPT's redirect URI was the same in every authorization from April to
+  December, across the six client IDs it registered.
+- Not seen yet: a restart with saved clients (ADR-029). The refresh then
+  answers 400 `invalid_grant` instead of 401 or 500, and whether ChatGPT
+  recovers with one sign-in as it did above can only be seen in
+  production; see [backlog.md](backlog.md).
 
 Reported by others, not observed here unless it says so:
 
 - It refuses servers on plain HTTP.
 - It registers a new client on every connection, so a client ID is not a
   stable identity for a user or a device. Under retry loops it was reported
-  to register hundreds of clients in minutes.
+  to register hundreds of clients in minutes. Observed here: one client
+  per connector, which ChatGPT goes on using across reconnections and
+  server restarts until the connector is deleted.
 - It registers without scopes. `/authorize` then rejected `scope=read`; the
   provider now assigns `read` to clients registered without scopes.
 - It needs `code_challenge_methods_supported: ["S256"]` in the server
@@ -400,11 +443,11 @@ Reported by others, not observed here unless it says so:
   connection failure.
 - After a container restart its token is unknown to the server. A plain 401
   may not make it start the flow again; the user may have to disconnect and
-  reconnect the server in ChatGPT (on 2026-12-30 reconnecting was not
-  enough, see above). OpenAI's documentation describes
-  re-authentication being triggered by an MCP-level response carrying
-  `_meta["mcp/www_authenticate"]`. Nothing in the server sends it. Not
-  verified.
+  reconnect the server in ChatGPT (on 2026-12-30 a failed refresh did make
+  it start the flow again, and reconnecting was not enough, see above).
+  OpenAI's documentation describes re-authentication being triggered by an
+  MCP-level response carrying `_meta["mcp/www_authenticate"]`. Nothing in
+  the server sends it. Not verified.
 - The connection steps printed by `zz-tools/test-oauth.sh` were written
   without access to a ChatGPT account.
 
@@ -475,14 +518,56 @@ written; it rests on reading the template. The play runs `nginx -t`.
   was designed as optional (a missing users file only disables OAuth logins),
   but the deployment does not treat it so: the playbook also refuses to run
   without at least one OAuth user in the vault.
-- **Restarting `mcp_server` clears all OAuth state.** Clients, codes and
-  tokens live in memory. ChatGPT users sign in again, after deleting and
-  creating their connector again (see
-  [ChatGPT (OAuth)](#chatgpt-oauth)); Claude Desktop is not affected.
-- **Exactly one `mcp_server` process.** For the same reason, a second worker
-  or replica would not know the first one's clients and tokens, and requests
-  would fail with 401 at random. The research judged memory storage fine up
-  to about 50 users and suggested Redis or SQLite beyond that.
+- **Restarting `mcp_server` clears codes and tokens, not saved clients.**
+  Codes and tokens live in memory, so ChatGPT users sign in again. A client
+  someone signed in through is read back from the clients file (ADR-029),
+  so the connector should not have to be created again; that is what a
+  restart cost until then (see [ChatGPT (OAuth)](#chatgpt-oauth)). A client
+  nobody signed in through is lost. Claude Desktop is not affected.
+- **`mcp_server_state` is the only writable mount of `mcp_server`.** The
+  named volume is mounted at `/app/state` and holds one file,
+  `oauth_clients.json` (`OAUTH_CLIENTS_FILE`), plus `oauth_clients.json.tmp`
+  for the instant of a write; the server removes anything it finds under
+  that second name. Compose creates the volume, so nothing has to exist
+  beforehand, unlike the two bind-mounted files. The server writes the
+  file with mode 600, through the temporary file and a rename; the rename
+  is seen because the mount is a directory, not a single file as above.
+  The file holds client secrets as the SDK issued them and must never be
+  copied into the repository. In the log,
+  `Client kept across restarts client=<id>` means the file was written at
+  that sign-in and `Client not kept across restarts client=<id>` that it
+  was not; `Clients file written after a failed write` says a later write
+  caught up.
+- **The clients file never stops the server.** Missing or empty: it
+  starts with no saved clients. Not readable, not valid JSON or not the
+  expected shape: it starts with none. An entry that does not validate,
+  or that repeats a client ID, is skipped and the others load. In both
+  cases the server logs one error, `Clients file did not load whole`,
+  leaves the file as it is and writes nothing to it until the next start,
+  so nothing replaces what the file holds; clients that sign in meanwhile
+  are logged as `Client not kept across restarts` and live in memory
+  only. They are unknown after the restart that follows the repair, so
+  their users have to delete the connector and create it again. Repair
+  the file, or remove it, and restart. A failed write is logged, its
+  temporary file is removed, the clients stay in memory and the next
+  token issued to a saved client tries again. Stopping the server and
+  deleting the file, or the volume, forgets every client, which is what
+  every restart did before ADR-029.
+- **The server rewrites the whole clients file from memory.** An entry
+  edited or removed by hand while `mcp_server` runs comes back with the
+  next write. A file put in place while it runs, such as a restored copy,
+  is replaced the same way. Stop the container first, and check the
+  edited file with `jq` before starting it: a file that does not parse is
+  not loaded. `jq` does not see everything: an entry that parses but does
+  not validate also stops the server from saving clients, and an entry
+  whose dates read as more than 365 days old is dropped at the start and
+  the file rewritten without it.
+- **Exactly one `mcp_server` process.** A second worker or replica would
+  not know the first one's tokens, nor any client registered or saved
+  after it started, because the file is read only at start, and requests
+  would fail with 401 at random. Each would also replace the clients
+  file with its own list. The research judged memory storage fine up to
+  about 50 users and suggested Redis or SQLite beyond that.
 - **`docker compose run` on one service starts its dependencies.** A one-off
   `docker compose run --rm mcp_server ...` tries to start Qdrant on port 6333
   and fails if another Qdrant already holds it. Use `docker run` on the built
@@ -508,6 +593,14 @@ written; it rests on reading the template. The play runs `nginx -t`.
 - **Losing the `indexer_state` volume is safe but slow.** The indexer starts
   again from the lookback window; duplicates are skipped before embedding.
   Only `docker compose down -v` destroys the Qdrant data.
+- **Losing the `mcp_server_state` volume costs every ChatGPT user a new
+  connector.** `docker compose down` and a deploy keep it;
+  `docker compose down -v` or replacing the VM loses it, and the server
+  then starts with no saved clients. To forget the saved clients alone,
+  remove the `mcp_server` container and then that one volume, and start
+  the service again. Docker refuses to remove a volume while a container
+  uses it, even a stopped one, and `down -v` would take the Qdrant data
+  with it.
 
 ## Indexer and search
 

@@ -26,16 +26,18 @@ was checked against the code on 2026-12-22.
 
 `OAuthProvider` is a thin layer over two objects: `OAuthStore`, which keeps
 clients, authorization codes and tokens in memory, and `SharedSecretVerifier`,
-which recognises the shared token. It never checks a password. `OAuthUsers`
-checks a username and password against a JSON file and is used only by the
-login routes. The SDK serves `/authorize`, `/token`, `/register`, `/revoke`
-and the metadata endpoints; the project adds only `/login`. `authorize()`
-redirects the browser to `/login` with every OAuth parameter in the query
-string, so the server keeps no session. `/login` can also be requested
-directly, so the handler checks those parameters again, against the
-registered client, before it shows the form or looks at a password
-(`LOGIN-06`). After a successful login it stores an authorization code and
-redirects to the client.
+which recognises the shared token. Since ADR-029 the store also keeps on disk
+the clients someone signed in through; codes and tokens are in memory only.
+The provider never checks a password. `OAuthUsers` checks a username and
+password against a JSON file and is used only by the login routes. The SDK
+serves `/authorize`, `/token`, `/register`, `/revoke` and the metadata
+endpoints; the project adds only `/login`. `authorize()` redirects the
+browser to `/login` with every OAuth parameter in the query string, so the
+server keeps no session. `/login` can also be requested directly, so the
+handler checks those parameters again, against the registered client, before
+it shows the form or looks at a password (`LOGIN-06`). After a successful
+login it tells the store to keep the client across restarts (ADR-029), stores
+an authorization code and redirects to the client.
 
 The research before the work recommended keeping pending authorizations in a
 server-side dictionary keyed by a session token. Its known cost was that
@@ -68,9 +70,9 @@ approval. Not every `D-xx` was the owner's own choice:
 | ID | Decision | In the code |
 |----|----------|-------------|
 | D-01 | `secrets.token_urlsafe(32)` for every opaque value: access tokens, refresh tokens, authorization codes and client secrets. 43 characters, 256 bits | As written for tokens and codes. Not for client secrets in production: the SDK generates the client ID with `uuid4()` and the secret with `secrets.token_hex(32)`, and the store's own `register_client()` is used only by tests |
-| D-02 | Lazy expiry: check the TTL on read and return `None` if expired. No background cleanup, because volume is low and a restart clears memory anyway | As written |
+| D-02 | Lazy expiry: check the TTL on read and return `None` if expired. No background cleanup, because volume is low and a restart clears memory anyway | As written for codes and tokens. Since ADR-029 a restart no longer clears the clients someone signed in through; their 365-day rule is applied the same lazy way, on read, at load and before each write |
 | D-03 | TTLs as constants: authorization code 10 min (the OAuth convention for a short, single-use code), access token 1 h (a balance of security and convenience), refresh token 24 h. Not configurable by environment (deferred as `HARD-02`) | As written. The research had recommended 7 days for the refresh token; why 24 h was adopted is not recorded |
-| D-04 | No locking. FastMCP runs a single-threaded event loop and dict operations are atomic | As written |
+| D-04 | No locking. FastMCP runs a single-threaded event loop and dict operations are atomic | As written. The clients file of ADR-029 is written from that same loop, one write at a time, with no lock. It relies on there being a single server process |
 | D-05 | Store the SDK's own types. Tokens were to be custom dataclasses | Differs: tokens are stored as the SDK's `AccessToken` and `RefreshToken` directly. They already have exactly the fields needed, and a custom layer would add a conversion step and a chance of mismatched fields. The store never builds an `OAuthToken`; the provider does that at exchange time |
 
 Rejected: `uuid4()` for tokens (122 bits of entropy; OAuth 2.1 asks for at
@@ -156,7 +158,7 @@ scopes. ChatGPT registers without them, and `/authorize` then rejected
 | D-04 | Post-Redirect-Get on failure: redirect to `/login?error=invalid_credentials` plus the OAuth parameters | As written |
 | D-05 | This avoids the browser's "resubmit form?" prompt on refresh | As written. Checked only through a test client, never in a browser |
 | D-06 | OAuth parameters travel in the query string of the form's `action`. The POST body holds only username and password | As written. Since 2026-12-30 GET and POST check them against the registered client before using them (`LOGIN-06`) |
-| D-07 | On success, create an authorization code in the store and redirect to `redirect_uri` with `code` and `state` | As written. The redirect goes to the URI as the client registered it, and the code carries the scopes that passed the check |
+| D-07 | On success, create an authorization code in the store and redirect to `redirect_uri` with `code` and `state` | As written. The redirect goes to the URI as the client registered it, and the code carries the scopes that passed the check. Since ADR-029 the handler first calls `record_sign_in()`, which writes the client to disk the first time someone signs in through it |
 
 Rejected: re-rendering the form on POST with hidden fields, hidden fields in
 general (they would put OAuth parameters next to the credentials), an ASGI
@@ -170,7 +172,7 @@ knowingly: one more round trip, a longer query string, slightly more code.
 
 | ID | Decision | In the code |
 |----|----------|-------------|
-| D-01 | Create the store, the users helper and the provider at module level in `main.py` | As written |
+| D-01 | Create the store, the users helper and the provider at module level in `main.py` | As written. Since ADR-029 the store is created with the path in `OAUTH_CLIENTS_FILE`, so it reads the clients file when `main.py` is imported |
 | D-02 | Mount `/login` with `mcp.custom_route()`, after creating `mcp` and before `mcp.run()` | As written |
 | D-03 | Pass `auth_server_provider=OAuthProvider(...)` instead of `token_verifier=...` | As written |
 | D-04 | `ClientRegistrationOptions(valid_scopes=["read"])` | As written, with `enabled=True`, which is required |
@@ -190,6 +192,10 @@ D-01 because `main.py` already created the verifier that way.
 | D-03 | `OAUTH_USERS_FILE` defaults to `/app/oauth_users.json` | As written |
 | D-04 | `jinja2>=3.1,<4` and `bcrypt>=4.1,<5` install on `python:3.12-slim` without build tools | As written |
 
+Added by ADR-029, after this phase: the named volume `mcp_server_state`,
+mounted at `/app/state`, holds the clients file. Until then `mcp_server` had
+only read-only mounts.
+
 ## Phase 7: Nginx
 
 | ID | Decision | In the code |
@@ -201,7 +207,7 @@ D-01 because `main.py` already created the verifier that way.
 | D-05 | Nginx adds or removes no CORS or `WWW-Authenticate` headers; the SDK sets them | As written |
 | D-06 | Keep `location / { return 444; }` as the catch-all | As written |
 | D-07 | The locations go in both the TLS server block and the pre-certificate HTTP block | As written |
-| D-08 | Add `OAUTH_USERS_FILE` to the production environment template, as a fixed value. It is a path inside the container that never varies, so an Ansible variable was rejected as needless | As written. The value equals the code's default |
+| D-08 | Add `OAUTH_USERS_FILE` to the production environment template, as a fixed value. It is a path inside the container that never varies, so an Ansible variable was rejected as needless | As written. The value equals the code's default. `OAUTH_CLIENTS_FILE` was added the same way (ADR-029) |
 
 ## Phase 8: testing
 
@@ -221,7 +227,7 @@ see [technical-notes.md](technical-notes.md#testing-the-sdk-integration).
 
 | Not built | Reason |
 |-----------|--------|
-| Persistent token storage | Few users and rare restarts; signing in again is acceptable. Tokens would often have expired anyway between restarts. It also means a single server process, see [technical-notes.md](technical-notes.md#docker) |
+| Persistent token storage | Few users and rare restarts; signing in again is acceptable. Tokens would often have expired anyway between restarts. It also means a single server process, see [technical-notes.md](technical-notes.md#docker). Still not built for codes and tokens. Registered clients were in memory for the same reasons until 2026-12-30, when losing them turned out to cost a new connector and not only a sign-in; those someone signed in through are now kept on disk (ADR-029) |
 | Scopes beyond `read` | Every client needs the same full access |
 | Admin UI for users or clients | A JSON file is enough for a handful of users |
 | Client ID Metadata Documents | Draft spec; ChatGPT still uses dynamic registration. Building it early would mean two registration paths. Revisit when ChatGPT adopts it |

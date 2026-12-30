@@ -127,7 +127,7 @@ action_deploy_ansible() {
 action_deploy_recreate() {
   "$GUM_BIN" style --foreground 1 --bold \
     "WARNING: This will destroy the VM and recreate it." \
-    "Docker volumes (qdrant_data, indexer_state) will be LOST."
+    "Docker volumes (qdrant_data, indexer_state, mcp_server_state) will be LOST."
   confirm_destructive "Recreate the VM?" || return 0
   setup_vault_env
   "${TOOLS_DIR}/tf" apply -replace="proxmox_virtual_environment_vm.mailrag"
@@ -272,6 +272,7 @@ action_info_containers() {
 ║  Docker volumes:                                             ║
 ║  • qdrant_data   — vector embeddings (persistent)            ║
 ║  • indexer_state  — indexer progress checkpoint (persistent)  ║
+║  • mcp_server_state — OAuth clients kept across restarts     ║
 ║  Volumes survive container restarts and redeployments.       ║
 ║  Only lost with: docker compose down -v                      ║
 ╚══════════════════════════════════════════════════════════════╝

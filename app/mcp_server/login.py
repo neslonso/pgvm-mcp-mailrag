@@ -167,6 +167,9 @@ async def _handle_post(
             status_code=303,
         )
 
+    # A client is written to disk only once someone signs in through it (ADR-029)
+    store.record_sign_in(client.client_id)
+
     # Generate authorization code (Phase 1)
     auth_code = store.create_authorization_code(
         client_id=client.client_id,

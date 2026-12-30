@@ -6,9 +6,14 @@ import base64
 import hashlib
 import json
 import secrets
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from datetime import date
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import bcrypt
+import httpx
 import pytest
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
@@ -27,7 +32,10 @@ from mcp.server.auth.settings import (
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.auth import OAuthClientInformationFull
 
+from auth import SharedSecretVerifier
 from login import register_login_routes
+from oauth_provider import OAuthProvider
+from oauth_store import OAuthStore
 from oauth_users import OAuthUsers
 
 SERVER_URL = "https://mcp.example.com"
@@ -63,14 +71,13 @@ def flow_app(store, provider, flow_users):
     return TestClient(app, follow_redirects=False)
 
 
-@pytest.fixture()
-def http_client(store, provider, flow_users):
-    """Yield a test client on the complete app, wired as main.py wires it.
-
-    Unlike flow_app, this app has the SDK's own handlers for /register,
-    /authorize, /token and /mcp, so a request reaches the provider the way
-    it does in production.
-    """
+@contextmanager
+def _serve(
+    store: OAuthStore,
+    provider: OAuthProvider,
+    users: OAuthUsers,
+) -> Iterator[TestClient]:
+    """Run the complete app, wired as main.py wires it, and yield a test client."""
     mcp = FastMCP(
         "test-http",
         host="0.0.0.0",
@@ -85,7 +92,7 @@ def http_client(store, provider, flow_users):
             revocation_options=RevocationOptions(enabled=True),
         ),
     )
-    register_login_routes(mcp, store, flow_users)
+    register_login_routes(mcp, store, users)
 
     # The context manager runs the app's lifespan, which /mcp needs.
     with TestClient(
@@ -95,6 +102,43 @@ def http_client(store, provider, flow_users):
         raise_server_exceptions=False,
     ) as client:
         yield client
+
+
+@pytest.fixture()
+def http_client(store, provider, flow_users):
+    """Yield a test client on the complete app, wired as main.py wires it.
+
+    Unlike flow_app, this app has the SDK's own handlers for /register,
+    /authorize, /token and /mcp, so a request reaches the provider the way
+    it does in production.
+    """
+    with _serve(store, provider, flow_users) as client:
+        yield client
+
+
+@pytest.fixture()
+def start_server(
+    clients_file: Path,
+    flow_users: OAuthUsers,
+    shared_secret_verifier: SharedSecretVerifier,
+) -> Callable[[], AbstractContextManager[TestClient]]:
+    """Return a function that starts the complete app as a new process would.
+
+    Each call builds a new store from the clients file, a new provider and a
+    new app, so nothing in memory is carried over from the call before it.
+    Starting it a second time is the restart of ADR-029.
+    """
+
+    def _start() -> AbstractContextManager[TestClient]:
+        store = OAuthStore(clients_file=str(clients_file))
+        provider = OAuthProvider(
+            store=store,
+            shared_secret_verifier=shared_secret_verifier,
+            server_url=SERVER_URL,
+        )
+        return _serve(store, provider, flow_users)
+
+    return _start
 
 
 def _obtain_tokens(http_client: TestClient) -> tuple[dict, dict]:
@@ -432,7 +476,28 @@ def _connect(
     response = http_client.post("/register", json=registration)
     assert response.status_code == 201, response.text
     registered = response.json()
+    token = _sign_in(http_client, registered, authorize_params, wrong_password_first)
+    return registered, token
 
+
+def _sign_in(
+    http_client: TestClient,
+    registered: dict,
+    authorize_params: dict,
+    wrong_password_first: bool = False,
+) -> dict:
+    """Run authorize, login and code exchange for a client already registered.
+
+    Args:
+        http_client: The server to talk to.
+        registered: What /register answered, on this server or on one that
+            ran before it on the same clients file.
+        authorize_params: What the client sends to /authorize.
+        wrong_password_first: Fail one login before the good one.
+
+    Returns:
+        The token response.
+    """
     verifier, challenge = generate_pkce_pair()
     authorize = http_client.get(
         "/authorize",
@@ -482,7 +547,7 @@ def _connect(
         token_request["client_secret"] = registered["client_secret"]
     token = http_client.post("/token", data=token_request)
     assert token.status_code == 200, token.text
-    return registered, token.json()
+    return token.json()
 
 
 # Shapes of dynamically registered clients. The first sends to /authorize
@@ -673,3 +738,345 @@ class TestDynamicRegistrationOverHttp:
 
         assert login.status_code == 400
         assert "location" not in login.headers
+
+
+def _authorize(http_client: TestClient, client_id: str) -> httpx.Response:
+    """Send a client's first request to /authorize and return the response."""
+    _, challenge = generate_pkce_pair()
+    return http_client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scope": "read",
+            "state": "s-restart",
+        },
+    )
+
+
+def _assert_client_not_found(response: httpx.Response, client_id: str) -> None:
+    """The answer /authorize gives for a client_id it does not know."""
+    assert response.status_code == 400, response.text
+    assert response.json()["error"] == "invalid_request"
+    description = response.json()["error_description"]
+    assert client_id in description
+    assert "not found" in description
+
+
+class TestClientsSurviveARestart:
+    """A client someone signed in through is known again after a restart (ADR-029).
+
+    The assistant application keeps the client_id it registered.  When the
+    server forgot it, /authorize answered 400 and the connector had to be
+    deleted and created again.  Tokens and codes are still lost, so the user
+    signs in once more, through the same client.
+    """
+
+    _REGISTRATION = {"client_name": "Restart Test", "redirect_uris": [REDIRECT_URI]}
+
+    @pytest.mark.parametrize("case", list(_DCR_CLIENTS))
+    def test_signed_in_client_connects_again_after_a_restart(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        case: str,
+    ) -> None:
+        """The same client_id and secret pass /authorize, /login, /token and /mcp."""
+        registration, authorize_params = _DCR_CLIENTS[case]
+        with start_server() as before:
+            registered, _ = _connect(before, registration, authorize_params)
+
+        with start_server() as after:
+            token = _sign_in(after, registered, authorize_params)
+
+            assert _mcp_initialize_status(after, token["access_token"]) == 200
+
+    def test_tokens_issued_before_the_restart_are_refused(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+    ) -> None:
+        """/mcp answers 401 to the old access token, /token 400 to the old refresh."""
+        with start_server() as before:
+            credentials, first = _obtain_tokens(before)
+            assert _mcp_initialize_status(before, first["access_token"]) == 200
+
+        with start_server() as after:
+            assert _mcp_initialize_status(after, first["access_token"]) == 401
+            response = _refresh(after, credentials, first["refresh_token"])
+
+            assert response.status_code == 400
+            assert response.json()["error"] == "invalid_grant"
+
+    def test_public_client_refresh_token_is_refused_after_a_restart(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+    ) -> None:
+        """A client without a secret is known, and its old refresh token is not."""
+        registration, authorize_params = _DCR_CLIENTS[
+            "hosted, public client, no scope registered"
+        ]
+        with start_server() as before:
+            registered, first = _connect(before, registration, authorize_params)
+        assert "client_secret" not in registered
+
+        with start_server() as after:
+            assert _mcp_initialize_status(after, first["access_token"]) == 401
+            response = _refresh(
+                after,
+                {"client_id": registered["client_id"]},
+                first["refresh_token"],
+            )
+
+            assert response.status_code == 400
+            assert response.json()["error"] == "invalid_grant"
+
+    def test_tokens_issued_after_the_restart_can_be_refreshed(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+    ) -> None:
+        """Once the user signs in again the client refreshes as before."""
+        with start_server() as before:
+            credentials, _ = _obtain_tokens(before)
+
+        with start_server() as after:
+            token = _sign_in(
+                after,
+                credentials,
+                {"redirect_uri": REDIRECT_URI, "scope": "read"},
+            )
+            response = _refresh(after, credentials, token["refresh_token"])
+
+            assert response.status_code == 200, response.text
+            refreshed = response.json()["access_token"]
+            assert _mcp_initialize_status(after, refreshed) == 200
+
+    def test_saved_client_secret_is_still_checked_after_a_restart(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+    ) -> None:
+        """/token refuses a wrong secret for a loaded client and takes the right one."""
+        with start_server() as before:
+            credentials, _ = _obtain_tokens(before)
+
+        with start_server() as after:
+            token = _sign_in(
+                after,
+                credentials,
+                {"redirect_uri": REDIRECT_URI, "scope": "read"},
+            )
+            wrong = {**credentials, "client_secret": "0" * 64}
+            refused = _refresh(after, wrong, token["refresh_token"])
+            accepted = _refresh(after, credentials, token["refresh_token"])
+
+            assert refused.status_code == 401
+            assert accepted.status_code == 200, accepted.text
+
+    def test_client_is_known_after_two_restarts(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        clients_file: Path,
+    ) -> None:
+        """Signing in again after each restart keeps one entry for the client."""
+        authorize_params = {"redirect_uri": REDIRECT_URI, "scope": "read"}
+        with start_server() as first:
+            registered, _ = _connect(first, self._REGISTRATION, authorize_params)
+        with start_server() as second:
+            _sign_in(second, registered, authorize_params)
+
+        with start_server() as third:
+            token = _sign_in(third, registered, authorize_params)
+
+            assert _mcp_initialize_status(third, token["access_token"]) == 200
+        saved = json.loads(clients_file.read_text(encoding="utf-8"))["clients"]
+        assert [entry["client"]["client_id"] for entry in saved] == [
+            registered["client_id"],
+        ]
+
+    def test_client_that_never_signed_in_is_unknown_after_a_restart(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+    ) -> None:
+        """A registration nobody signed in through gets "not found" at /authorize."""
+        with start_server() as before:
+            registered = before.post("/register", json=self._REGISTRATION).json()
+            assert _authorize(before, registered["client_id"]).status_code == 302
+
+        with start_server() as after:
+            response = _authorize(after, registered["client_id"])
+
+            _assert_client_not_found(response, registered["client_id"])
+
+    def test_wrong_password_alone_does_not_keep_the_client(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        clients_file: Path,
+    ) -> None:
+        """A client seen only with a failed login is unknown after a restart."""
+        with start_server() as before:
+            registered = before.post("/register", json=self._REGISTRATION).json()
+            login_url = urlparse(
+                _authorize(before, registered["client_id"]).headers["location"],
+            )
+            failed = before.post(
+                f"{login_url.path}?{login_url.query}",
+                data={"username": "testuser", "password": "wrong"},
+            )
+            assert failed.status_code == 303
+        assert not clients_file.parent.exists()
+
+        with start_server() as after:
+            response = _authorize(after, registered["client_id"])
+
+            _assert_client_not_found(response, registered["client_id"])
+
+    def test_anonymous_registrations_leave_no_file(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        clients_file: Path,
+    ) -> None:
+        """Registering, /authorize and the login form write nothing to disk."""
+        with start_server() as server:
+            for number in range(20):
+                response = server.post(
+                    "/register",
+                    json={
+                        "client_name": f"Anonymous {number}",
+                        "redirect_uris": [REDIRECT_URI],
+                    },
+                )
+                assert response.status_code == 201, response.text
+                authorize = _authorize(server, response.json()["client_id"])
+                login_url = urlparse(authorize.headers["location"])
+                form = server.get(f"{login_url.path}?{login_url.query}")
+                assert form.status_code == 200
+
+        assert not clients_file.exists()
+        assert not clients_file.parent.exists()
+
+    def test_only_the_signed_in_client_is_saved_among_many(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        clients_file: Path,
+    ) -> None:
+        """One sign-in saves one client, however many registered around it."""
+        authorize_params = {"redirect_uri": REDIRECT_URI, "scope": "read"}
+        with start_server() as before:
+            for _ in range(5):
+                before.post("/register", json=self._REGISTRATION)
+            registered, _ = _connect(before, self._REGISTRATION, authorize_params)
+            bystander = before.post("/register", json=self._REGISTRATION).json()
+
+        saved = json.loads(clients_file.read_text(encoding="utf-8"))["clients"]
+        assert [entry["client"]["client_id"] for entry in saved] == [
+            registered["client_id"],
+        ]
+        with start_server() as after:
+            assert _authorize(after, registered["client_id"]).status_code == 302
+            _assert_client_not_found(
+                _authorize(after, bystander["client_id"]),
+                bystander["client_id"],
+            )
+
+    def test_tokens_and_codes_are_not_in_the_file(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        clients_file: Path,
+    ) -> None:
+        """What /token issued over HTTP stays in memory, refreshes included."""
+        with start_server() as server:
+            credentials, first = _obtain_tokens(server)
+            second = _refresh(server, credentials, first["refresh_token"]).json()
+
+        content = clients_file.read_text(encoding="utf-8")
+        for token in (
+            first["access_token"],
+            first["refresh_token"],
+            second["access_token"],
+            second["refresh_token"],
+        ):
+            assert token not in content
+
+    def test_client_idle_for_a_year_is_unknown_after_a_restart(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        at_day: Callable[..., date],
+    ) -> None:
+        """A start 365 days after the last token knows the client; one day later not."""
+        at_day(0)
+        with start_server() as before:
+            credentials, _ = _obtain_tokens(before)
+
+        at_day(365)
+        with start_server() as on_the_limit:
+            response = _authorize(on_the_limit, credentials["client_id"])
+            assert response.status_code == 302
+
+        at_day(366)
+        with start_server() as past_the_limit:
+            response = _authorize(past_the_limit, credentials["client_id"])
+            _assert_client_not_found(response, credentials["client_id"])
+
+    def test_signing_in_again_within_the_year_keeps_the_client(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        at_day: Callable[..., date],
+    ) -> None:
+        """The 365 days count from the last token /token issued, not the first."""
+        authorize_params = {"redirect_uri": REDIRECT_URI, "scope": "read"}
+        at_day(0)
+        with start_server() as before:
+            credentials, _ = _obtain_tokens(before)
+            at_day(300)
+            _sign_in(before, credentials, authorize_params)
+
+        at_day(665)
+        with start_server() as on_the_limit:
+            response = _authorize(on_the_limit, credentials["client_id"])
+            assert response.status_code == 302
+
+        at_day(666)
+        with start_server() as past_the_limit:
+            response = _authorize(past_the_limit, credentials["client_id"])
+            _assert_client_not_found(response, credentials["client_id"])
+
+    def test_refresh_counts_as_a_token_issued(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        at_day: Callable[..., date],
+    ) -> None:
+        """A refresh the day after the sign-in moves the limit by that day."""
+        at_day(0)
+        with start_server() as before:
+            credentials, first = _obtain_tokens(before)
+            at_day(1, hour=0)
+            response = _refresh(before, credentials, first["refresh_token"])
+            assert response.status_code == 200, response.text
+
+        at_day(366)
+        with start_server() as on_the_limit:
+            response = _authorize(on_the_limit, credentials["client_id"])
+            assert response.status_code == 302
+
+        at_day(367)
+        with start_server() as past_the_limit:
+            response = _authorize(past_the_limit, credentials["client_id"])
+            _assert_client_not_found(response, credentials["client_id"])
+
+    def test_client_becomes_unknown_while_the_server_runs(
+        self,
+        start_server: Callable[[], AbstractContextManager[TestClient]],
+        at_day: Callable[..., date],
+    ) -> None:
+        """The 365 days also end for a server that was never restarted."""
+        at_day(0)
+        with start_server() as server:
+            credentials, _ = _obtain_tokens(server)
+
+            at_day(365)
+            assert _authorize(server, credentials["client_id"]).status_code == 302
+            at_day(366)
+            response = _authorize(server, credentials["client_id"])
+
+            _assert_client_not_found(response, credentials["client_id"])

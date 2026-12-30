@@ -30,11 +30,13 @@ Status values: **in force**, **in force with changes**, **partly superseded**,
 | ADR-020 | Conditional Nginx template for Certbot | In force |
 | ADR-021 | Terraform state kept local | In force |
 | ADR-022 | Dedicated SSH deploy key from the vault | In force with changes (ADR-026) |
-| ADR-023 | OAuth 2.1 alongside the shared secret | In force |
+| ADR-023 | OAuth 2.1 alongside the shared secret | In force with changes (ADR-029) |
 | ADR-024 | IMAP accounts in a mounted `accounts.json` | In force |
 | ADR-025 | Manual deployment, no CI/CD | In force |
 | ADR-026 | Secrets rendered from the vault, real config unversioned | In force |
 | ADR-027 | Hybrid search: semantic plus metadata | In force |
+| ADR-028 | Exact dependency versions in one constraints file | In force |
+| ADR-029 | OAuth clients someone signed in through kept on disk | In force |
 
 ---
 
@@ -331,6 +333,13 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   (key management for no benefit), persistent token storage.
 - **Accepted trade-off:** Tokens are lost when the container restarts, and
   ChatGPT users must sign in again.
+- **Today:** In force, with one change. Registered clients were kept in
+  memory too, and on 2026-12-30 a restart showed the cost: ChatGPT kept
+  using a client ID the server no longer knew, and signing in again was
+  not possible until the connector was deleted and created again. Since
+  ADR-029 a client someone signed in through is also kept on disk. Codes
+  and tokens are still in memory only, and persistent token storage is
+  still discarded.
 
 ## ADR-024: IMAP accounts in a mounted `accounts.json`
 
@@ -411,6 +420,93 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   server. Aligning them is a separate change, see [backlog.md](backlog.md).
 - **Cost:** updates no longer happen by themselves. Nobody will notice a
   security fix in a library unless they run `lock-deps --upgrade`.
+
+## ADR-029: OAuth clients someone signed in through are kept on disk
+
+- **Date:** 2026-12-30
+- **Choice:** A dynamically registered client lives in memory only until
+  someone signs in through it with a correct password at `/login`. From
+  that first sign-in it is also written to a JSON file and loaded again at
+  start. A saved client is dropped after 365 days without being issued a
+  token. Authorization codes, access tokens and refresh tokens stay in
+  memory only. This changes ADR-023, where all OAuth state was in memory,
+  for clients alone. The owner chose both rules, the 365 days and that the
+  file keeps the date of the last token.
+- **Why:** On 2026-12-30 a deploy restarted `mcp_server`. ChatGPT kept the
+  client ID it had registered before, `/authorize` answered 400, "Client
+  ID ... not found", and the owner had to delete the connector and create
+  it again. The logs show that after a refresh failed with 500, with the
+  client still known, ChatGPT came back to `/authorize` with the same
+  client ID and one sign-in was enough; see
+  [technical-notes.md](technical-notes.md#chatgpt-oauth). A restart should
+  now cost each ChatGPT user one sign-in instead of a new connector.
+- **Where:** `OAUTH_CLIENTS_FILE`, by default
+  `/app/state/oauth_clients.json`, in the named volume `mcp_server_state`.
+  It is the first writable mount of `mcp_server`.
+- **What is saved:** per client, the registration as the SDK built it, the
+  date of the sign-in that saved it and the date of the last token issued
+  to it (UTC days). The file is rewritten whole when a client is saved,
+  when a client is dropped, and at most once a day per client when a token
+  is issued.
+- **What is not saved:** codes and tokens, so after a restart every user
+  signs in again once; and a client nobody signed in through, so a
+  registration alone never writes to disk.
+- **The 365-day rule:** `CLIENT_IDLE_DAYS` in `oauth_store.py`, judged by
+  the date of the last token, or of the sign-in if no token was issued.
+  It is applied lazily, as the TTLs are: when the client is looked up,
+  when the file is loaded and before each write. A dropped client behaves
+  like an unknown one, so its user has to delete the connector and create
+  it again.
+- **Client secrets:** the file holds them exactly as the SDK issued them,
+  because the SDK compares them in clear. It is written with mode 600,
+  through a temporary file and a rename, lives only in the volume and must
+  never be committed.
+- **Failure:** a missing, unreadable or unwritable file never stops the
+  server; it logs and carries on in memory. A file that does not load
+  whole, because it cannot be read, is not valid JSON, has another shape
+  or holds an entry that does not validate or repeats a client ID, is
+  left as it is: the server uses the entries that loaded and writes
+  nothing to the file until it is repaired, or removed, and the server
+  restarted. A mistake made editing the file by hand that keeps it from
+  loading whole therefore does not cost the clients it held, but until it
+  is corrected no new client is saved. A mistake that still loads is not
+  caught: an entry whose dates read as more than 365 days old is dropped
+  at the start and the file is rewritten without it. Renaming the bad
+  file aside, or replacing it at the next write, were tried first and
+  discarded: both could lose what the file held. A failed write is tried
+  again with the next token issued to a saved client. Stopping the server
+  and removing the file, or the volume, forgets every client, which is
+  what every restart did before this decision.
+- **Discarded:**
+  - Keeping everything in memory, as before: every restart costs a new
+    connector.
+  - Saving refresh tokens too, so that a restart would cost nothing: more
+    secrets on disk for a smaller gain, one sign-in per restart.
+  - Writing the client at registration: registrations nobody signed in
+    through would reach the disk.
+  - No expiry, or recognising an abandoned client some other way: ChatGPT
+    was not seen to send anything when a connector was deleted, and it
+    calls `/revoke` when it reconnects too, so a revocation does not mean
+    the client is gone.
+  - Saving with each client the username of the sign-in, as an earlier
+    proposal did: not taken up. The file holds no usernames.
+  - A database such as SQLite or Redis, which the research suggested for
+    a larger service: one small file rewritten whole is enough for a
+    handful of clients.
+  - A pre-registered client instead of dynamic registration: not pursued
+    here.
+- **Checked:** in-process on 2026-12-30, on the complete app, with a
+  second store that reads the same file standing in for the restart. A
+  refresh sent by a saved client answers 400 `invalid_grant` instead of
+  401, `/authorize` with its client ID redirects to `/login`, and one
+  sign-in gives new tokens.
+- **Limits:** the first deploy of this change still loses the clients
+  registered before it. `docker compose down` keeps the volume;
+  `down -v` or replacing the VM loses it. The 365-day rule trusts the
+  clock: a start with the clock more than 365 days ahead drops every
+  saved client, and correcting the clock does not bring them back. That
+  ChatGPT recovers with one sign-in after a restart with saved clients
+  has not been seen in production, see [backlog.md](backlog.md).
 
 ## Choices in the code with no recorded rationale
 

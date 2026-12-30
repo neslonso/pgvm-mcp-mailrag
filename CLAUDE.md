@@ -37,9 +37,13 @@ that kind is not recorded anywhere.
 - **Auth:** one `OAuthProvider` passed to FastMCP as `auth_server_provider`.
   It checks the shared secret (`MCP_API_KEY`) first, then OAuth tokens.
   FastMCP rejects `auth_server_provider` together with `token_verifier`.
-- **OAuth state:** clients, codes and tokens live in memory. Restarting
-  `mcp_server` signs every ChatGPT user out, and each of them has to delete
-  the connector in ChatGPT and create it again.
+- **OAuth state:** codes and tokens live in memory, so restarting
+  `mcp_server` signs every ChatGPT user out. A registered client is also
+  written to `OAUTH_CLIENTS_FILE` once someone signs in through it, so
+  that signing in again should be enough after a restart, and is dropped
+  after 365 days without a token (ADR-029). When the server does not know
+  a client, its user has to delete the connector in ChatGPT and create it
+  again.
 - **OAuth users:** `oauth_users.json`, an object keyed by username, with
   bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with
   `zz-tools/hash-password`.
@@ -61,7 +65,7 @@ that kind is not recorded anywhere.
 1. **Check `docs/IA/decisions.md` before an architectural change,** and
    record new decisions there with the next `ADR` number.
 2. **Never commit real configuration or secrets:** `.env`, `accounts.json`,
-   `oauth_users.json`, `terraform.tfvars`, `vault.yml`,
+   `oauth_users.json`, `oauth_clients.json`, `terraform.tfvars`, `vault.yml`,
    `group_vars/all.yml`, private keys. Only the `.example` files are tracked.
 3. **Keep unfixed security weaknesses out of tracked files.** They go in
    `docs/IA/security-pending.local.md`, which is gitignored.
@@ -153,7 +157,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
 │       ├── tools.py                    # search_emails, get_thread, get_recent_emails
 │       ├── auth.py                     # SharedSecretVerifier
 │       ├── oauth_provider.py           # OAuthProvider (dual auth)
-│       ├── oauth_store.py              # In-memory clients, codes, tokens
+│       ├── oauth_store.py              # Codes, tokens in memory; clients also on disk
 │       ├── oauth_users.py              # Username and password check
 │       ├── login.py, templates/login.html
 │       └── tests/
@@ -186,7 +190,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
   datetime index on `date`; full-text indexes on `from`, `subject`, `to`.
 - **Infrastructure:** Terraform with `bpg/proxmox`, Ansible, Nginx with
   Let's Encrypt, Debian 12, Docker Compose.
-- **Tests:** pytest. 46 tests in `app/shared/tests`, 148 in
+- **Tests:** pytest. 46 tests in `app/shared/tests`, 326 in
   `app/mcp_server/tests`.
 
 ## Configuration
@@ -200,6 +204,7 @@ Environment variables, loaded from `app/.env` by Docker Compose:
 | `MCP_SERVER_URL` | Public URL, used in OAuth metadata and login redirects | required |
 | `MCP_SERVER_HOST`, `MCP_SERVER_PORT` | Bind address and port | `0.0.0.0`, `8765` |
 | `OAUTH_USERS_FILE` | Path of the OAuth users file | `/app/oauth_users.json` |
+| `OAUTH_CLIENTS_FILE` | Path of the file of saved OAuth clients | `/app/state/oauth_clients.json` |
 | `QDRANT_HOST`, `QDRANT_PORT` | Qdrant connection | `qdrant`, `6333` in Compose |
 | `INDEXER_POLL_INTERVAL_SECONDS` | Poll cycle | `300` |
 | `INDEXER_LOOKBACK_DAYS` | Initial lookback | `730` |
@@ -209,6 +214,14 @@ Environment variables, loaded from `app/.env` by Docker Compose:
 `accounts.json` and `oauth_users.json` are mounted read-only and must exist
 before the stack starts. In production Ansible renders all three files from
 the vault.
+
+The clients file is the only one `mcp_server` writes. It lives in the named
+volume `mcp_server_state`, needs nothing to exist beforehand, and holds
+client secrets: never copy it into the repository. If it cannot be written,
+the server logs it, keeps the clients in memory and tries again at the next
+token. If it does not load whole, the server logs it, starts with the
+clients that loaded, or with none, and leaves the file as it is: no client
+is saved until the file is repaired or removed and the server restarted.
 
 A new environment variable goes in `app/.env.example` and in
 `infra/ansible/roles/deploy/templates/env.j2`. The production `.env` is
@@ -268,7 +281,7 @@ rendered only from that template.
 |---------|------|----------|
 | `qdrant` | Vector database, data in the `qdrant_data` volume | `127.0.0.1:6333` |
 | `indexer` | Polls IMAP, embeds new email, upserts into Qdrant | none |
-| `mcp_server` | MCP tools and OAuth endpoints | `127.0.0.1:8765` |
+| `mcp_server` | MCP tools and OAuth endpoints, clients in `mcp_server_state` | `127.0.0.1:8765` |
 | `dozzle` | Log viewer | `127.0.0.1:8080` |
 
 Nginx runs on the VM outside Docker and is the only public entry point. It
@@ -299,7 +312,8 @@ accepts it if it equals `MCP_API_KEY`, or if it is a live OAuth access token.
 The OAuth flow for ChatGPT: the client registers itself at `/register`; the
 SDK validates `/authorize` and calls `OAuthProvider.authorize()`, which
 redirects to `/login` with the OAuth parameters in the query string; the
-login handler checks those parameters again, then the password, and
+login handler checks those parameters again, then the password, saves the
+client to disk the first time someone signs in through it (ADR-029) and
 redirects back with an authorization code; the SDK verifies PKCE at `/token`
 and the provider issues the tokens.
 The SDK serves every endpoint except `/login`.

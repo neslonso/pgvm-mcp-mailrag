@@ -36,6 +36,7 @@ services:
     volumes:
       - ./accounts.json:/app/accounts.json:ro
       - ./oauth_users.json:/app/oauth_users.json:ro
+      - mcp_server_state:/app/state
     ports:
       - "127.0.0.1:8765:8765"
     restart: unless-stopped
@@ -51,3 +52,4 @@ services:
 volumes:
   qdrant_data:
   indexer_state:
+  mcp_server_state:

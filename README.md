@@ -219,7 +219,7 @@ app/
   mcp_server/                     # MCP Streamable HTTP server
     main.py, tools.py, auth.py    # Core server + tool definitions + auth
     oauth_provider.py             # OAuth 2.1 provider (ChatGPT support)
-    login.py, oauth_store.py      # Login flow + token storage
+    login.py, oauth_store.py      # Login flow + client and token storage
     oauth_users.py                # User credential verification
     templates/login.html          # OAuth login form (Jinja2)
     tests/
@@ -250,6 +250,7 @@ zz-tools/
 |----------|--------|
 | MCP transport | Streamable HTTP (SSE is deprecated) |
 | Auth | Shared Bearer token + OAuth 2.1 |
+| OAuth state | Tokens in memory; clients kept in a Docker volume once someone signs in through them |
 | Embeddings | OpenAI `text-embedding-3-small`, 1536 dimensions |
 | Vector DB | Qdrant, cosine distance, score threshold 0.3 |
 | Thread reconstruction | JWZ algorithm (References → In-Reply-To → self) |

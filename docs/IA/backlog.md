@@ -125,15 +125,16 @@ log, read on the VM.
 ### Checked in production on 2026-12-30
 
 The deploy that carried the `/login` parameter check (`LOGIN-06`).
-Evidence: the owner's report of what the browser and ChatGPT showed. The
-server's log was not read.
+Evidence: the owner's report of what the browser and ChatGPT showed, and
+the Nginx and container logs, read later that day.
 
 - The deployed server answers 400 to a `/login` request for a client that
   is not registered. Before the deploy it answered 200.
-- The restart cleared the registered clients. ChatGPT asked to reconnect
-  and sent `/authorize` with the client ID it held from before the
-  restart; the SDK answered 400, "Client ID ... not found". This happens
-  before `/login` and is the same without the change.
+- The restart cleared the registered clients. ChatGPT sent a refresh to
+  `/token`, which answered 401, then asked to reconnect and sent
+  `/authorize` with the client ID it held from before the restart; the
+  SDK answered 400, "Client ID ... not found". This happens before
+  `/login` and is the same without the change. ADR-029 came out of it.
 - After the connector was deleted and created again in ChatGPT, it
   registered as a new client, the login went through the form and the
   owner reported it working.
@@ -152,15 +153,27 @@ Against the deployed server:
 - A failed login through the form in a browser: the URL should end at
   `/login?error=...`, the browser should not offer to resubmit, and the
   error banner should be readable.
-- Revoking a token at `/revoke`. Nothing has ever called that route over
-  HTTP; the script has no step for it.
+- That `/revoke` revokes. ChatGPT calls the route when it reconnects, and
+  it answered 200 twice on 2026-12-22, but nobody checked that the tokens
+  stopped working. The script has no step for it and no test goes through
+  the route.
 - Which `token_endpoint_auth_method` ChatGPT registers with. The flow
   completed, and the server's log does not show the registration body.
+  The clients file will show it once a ChatGPT client is saved (ADR-029).
 - That routes not listed in Nginx are dropped, and that CORS and
   `WWW-Authenticate` headers arrive intact.
-- What makes ChatGPT ask to reconnect after a restart. On 2026-12-30 it
-  did ask, and then reused its old client ID; whether a 401 from `/mcp` or
-  a failed refresh prompted it was not looked at.
+- That ChatGPT recovers with one sign-in after a restart with saved
+  clients (ADR-029). Its refresh then answers 400 `invalid_grant`; the
+  recoveries seen so far followed a 500, with the client still known.
+  Two refreshes that were answered 400, on 2026-04-06 and 2026-12-27,
+  were followed by no `/authorize` in the log. The recovery can only be
+  seen in production, after this change is deployed and `mcp_server` is
+  restarted once more: the deploy itself still loses the clients
+  registered before it.
+- That the clients file is written in production: after the first sign-in
+  following the deploy, `/app/state/oauth_clients.json` should exist in
+  the `mcp_server` container with mode 600, and the log should have
+  `Client kept across restarts client=<id>`.
 
 On real data:
 
@@ -237,9 +250,10 @@ suggestion when the question was raised.
 
 ## Test gaps
 
-- `app/mcp_server/tools.py` and `main.py` have no tests. A `test_wiring.py`
-  with four tests was planned (provider wired, registration options, metadata
-  routes, shared secret) and never written.
+- `app/mcp_server/tools.py` has no tests, and `main.py` only two, on where
+  it keeps the clients file (`test_main.py`). A `test_wiring.py` with four
+  tests was planned (provider wired, registration options, metadata routes,
+  shared secret) and never written.
 - The indexer has no tests: state handling, batching, the main loop.
 - `test_qdrant.py` checks point IDs and method signatures only. No test
   calls a search or an upsert. The metadata search and the merge of ADR-027
@@ -249,13 +263,15 @@ suggestion when the question was raised.
 - No test covers the mail pipeline end to end, and none runs against a real
   IMAP server, although that was promised from an early phase. The
   reconciliation stub's TODO waits for exactly that.
-- OAuth, in general: only the refresh tests (`TestRefreshOverHttp`) and
-  the registration tests (`TestDynamicRegistrationOverHttp`) go through
-  the SDK's `/register`, `/authorize`, `/token` and `/mcp`, and almost only
-  on paths where everything succeeds. The scope default for clients
+- OAuth, in general: only the refresh tests (`TestRefreshOverHttp`), the
+  registration tests (`TestDynamicRegistrationOverHttp`) and the restart
+  tests (`TestClientsSurviveARestart`) go through the SDK's `/register`,
+  `/authorize`, `/token` and `/mcp`. The scope default for clients
   registered without scopes is asserted only on refreshed tokens. A 401
-  is checked only for an access token replaced by a refresh. No test of
-  PKCE rejection or of `/revoke` over HTTP.
+  from `/mcp` is checked for an access token replaced by a refresh and
+  for one issued before a restart; a 401 from `/token` only for a wrong
+  client secret. No test sends an unknown client to `/token` or
+  `/revoke`, and none covers PKCE rejection or `/revoke` over HTTP.
 - OAuth, the login form: one flow test sends `resource` but none asserts
   that the code keeps it, and losing it in the failure redirect would go
   unnoticed. Losing `redirect_uri_provided_explicitly` there is caught
@@ -287,6 +303,6 @@ cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
 | FI-05 | Monitoring and alerting | A Prometheus metrics endpoint on both services, a Grafana dashboard, alerts on indexer failure or prolonged lag. Metrics: indexing lag, search latency, errors |
 | FI-06 | IMAP connection pooling | For `get_thread` under concurrent use |
 | - | Remote Terraform state | Deferred on purpose, see ADR-021 |
-| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out, nor that the connector then has to be deleted and created again (seen on 2026-12-30) |
+| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out. Since ADR-029 signing in again should be enough. The connector has to be deleted and created again only when the server no longer knows its client: one registered before ADR-029 was deployed, one unused for 365 days, one whose sign-in never reached the clients file (logged as `Client not kept across restarts`), or any after the `mcp_server_state` volume is lost |
 | - | A way to decline on the login form | The form has no cancel action, so the client never receives `access_denied` |
 | - | Document how operators connect a client | The client entry exists only in [technical-notes.md](technical-notes.md#connecting-clients), and was not tried with Claude Desktop |

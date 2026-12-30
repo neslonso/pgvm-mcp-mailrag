@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import bcrypt
@@ -347,3 +348,179 @@ class TestLoginRequestValidation:
         resp = login_app["client"].get("/login", params=_oauth_params(unnamed))
         assert resp.status_code == 200
         assert f"{unnamed.client_id} is requesting access" in resp.text
+
+
+class TestLoginSavesClient:
+    """A client is kept across restarts from its first correct password (ADR-029).
+
+    The store writes a client to its file when record_sign_in() is called,
+    so each test looks at what a new store on the same file knows.
+    """
+
+    CREDENTIALS = {"username": "testuser", "password": "testpass"}
+
+    @pytest.fixture()
+    def store(self, file_store: OAuthStore) -> OAuthStore:
+        """Give login_app a store that keeps signed-in clients in a file."""
+        return file_store
+
+    def _assert_not_saved(self, clients_file: Path) -> None:
+        """Nothing was written: neither the file nor its directory exists."""
+        assert not clients_file.exists()
+        assert not clients_file.parent.exists()
+
+    def test_correct_password_saves_the_client(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """After a successful login a new store knows the client as registered."""
+        registered = login_app["registered_client"]
+
+        resp = login_app["client"].post(
+            "/login", params=_oauth_params(registered), data=self.CREDENTIALS,
+        )
+
+        assert resp.status_code == 302
+        restarted = OAuthStore(clients_file=str(clients_file))
+        assert restarted.get_client(registered.client_id) == registered
+
+    def test_client_is_saved_before_its_code_is_exchanged(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """The login alone saves the client; the code stays in memory."""
+        registered = login_app["registered_client"]
+
+        resp = login_app["client"].post(
+            "/login", params=_oauth_params(registered), data=self.CREDENTIALS,
+        )
+
+        code = parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+        assert login_app["store"].get_authorization_code(code) is not None
+        assert code not in clients_file.read_text(encoding="utf-8")
+        restarted = OAuthStore(clients_file=str(clients_file))
+        assert restarted.get_authorization_code(code) is None
+
+    def test_only_the_client_of_the_login_is_saved(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """Another registered client stays in memory when one signs in."""
+        registered = login_app["registered_client"]
+        other = login_app["store"].register_client(
+            OAuthClientInformationFull(
+                client_id="placeholder",
+                redirect_uris=["https://example.com/callback"],
+                scope="read",
+            ),
+        )
+
+        login_app["client"].post(
+            "/login", params=_oauth_params(registered), data=self.CREDENTIALS,
+        )
+
+        restarted = OAuthStore(clients_file=str(clients_file))
+        assert restarted.get_client(registered.client_id) is not None
+        assert restarted.get_client(other.client_id) is None
+
+    @pytest.mark.parametrize(
+        "credentials",
+        [
+            {"username": "testuser", "password": "wrong"},
+            {"username": "nobody", "password": "testpass"},
+            {"username": "testuser", "password": ""},
+            {},
+        ],
+    )
+    def test_wrong_password_does_not_save_the_client(
+        self, login_app: dict, clients_file: Path, credentials: dict,
+    ) -> None:
+        """A login that fails writes nothing."""
+        params = _oauth_params(login_app["registered_client"])
+
+        resp = login_app["client"].post("/login", params=params, data=credentials)
+
+        assert resp.status_code == 303
+        self._assert_not_saved(clients_file)
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"client_id": "unknown-id-xyz"},
+            {"redirect_uri": "https://other.example.net/callback"},
+            {"code_challenge": ""},
+            {"scope": "admin"},
+        ],
+    )
+    def test_rejected_request_does_not_save_the_client(
+        self, login_app: dict, clients_file: Path, change: dict,
+    ) -> None:
+        """A request /login refuses writes nothing, even with the right password."""
+        params = {**_oauth_params(login_app["registered_client"]), **change}
+
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+
+        assert resp.status_code == 400
+        self._assert_not_saved(clients_file)
+
+    @pytest.mark.parametrize("extra", [{}, {"error": "invalid_credentials"}])
+    def test_get_does_not_save_the_client(
+        self, login_app: dict, clients_file: Path, extra: dict,
+    ) -> None:
+        """Showing the form writes nothing."""
+        params = {**_oauth_params(login_app["registered_client"]), **extra}
+
+        resp = login_app["client"].get("/login", params=params)
+
+        assert resp.status_code == 200
+        self._assert_not_saved(clients_file)
+
+    def test_correct_password_after_a_wrong_one_saves_the_client(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """The retry that follows a failed login saves the client."""
+        registered = login_app["registered_client"]
+        failed = login_app["client"].post(
+            "/login",
+            params=_oauth_params(registered),
+            data={"username": "testuser", "password": "wrong"},
+        )
+        self._assert_not_saved(clients_file)
+
+        resp = login_app["client"].post(
+            failed.headers["location"], data=self.CREDENTIALS,
+        )
+
+        assert resp.status_code == 302
+        restarted = OAuthStore(clients_file=str(clients_file))
+        assert restarted.get_client(registered.client_id) == registered
+
+    def test_second_login_leaves_the_file_as_it_is(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """Signing in again through a saved client changes nothing on disk."""
+        params = _oauth_params(login_app["registered_client"])
+        login_app["client"].post("/login", params=params, data=self.CREDENTIALS)
+        saved = clients_file.read_text(encoding="utf-8")
+
+        resp = login_app["client"].post(
+            "/login", params=params, data=self.CREDENTIALS,
+        )
+
+        assert resp.status_code == 302
+        assert clients_file.read_text(encoding="utf-8") == saved
+
+    def test_login_succeeds_when_the_file_cannot_be_written(
+        self, login_app: dict, clients_file: Path,
+    ) -> None:
+        """A failed write does not cost the user the login."""
+        clients_file.parent.write_text("not a directory")
+
+        resp = login_app["client"].post(
+            "/login",
+            params=_oauth_params(login_app["registered_client"]),
+            data=self.CREDENTIALS,
+        )
+
+        assert resp.status_code == 302
+        code = parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
+        assert login_app["store"].get_authorization_code(code) is not None

@@ -16,6 +16,7 @@ venv/
 app/accounts.json
 app/accounts.prod.json
 app/oauth_users.json
+oauth_clients.json*
 app/.env.prod
 
 # Docker

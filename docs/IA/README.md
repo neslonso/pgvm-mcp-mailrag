@@ -11,7 +11,7 @@ run it, read the top-level `README.md`. For conventions, read `CLAUDE.md`.
 
 | File | Use it for |
 |------|------------|
-| [decisions.md](decisions.md) | Architecture decisions `ADR-001` to `ADR-028`, with rationale and current status |
+| [decisions.md](decisions.md) | Architecture decisions `ADR-001` to `ADR-029`, with rationale and current status |
 | [oauth-decisions.md](oauth-decisions.md) | The `D-xx` decisions of the OAuth work, and which source file each `D-xx` comment refers to |
 | [requirements.md](requirements.md) | Requirement IDs (`SEARCH-01`, `PROV-03`, `TEST-04`, ...) and whether the code meets them |
 | [technical-notes.md](technical-notes.md) | Non-obvious behaviour of the MCP SDK, Nginx, Docker, bcrypt, Proxmox and IMAP that shaped the code; how clients connect; external references |
