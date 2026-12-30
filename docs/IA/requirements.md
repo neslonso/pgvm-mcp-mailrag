@@ -4,7 +4,7 @@ Requirement IDs appear in code comments, test names and `zz-tools/test-oauth.sh`
 This file says what each one asks for and whether the code meets it.
 
 Status was checked by reading the code on 2026-12-22. Both unit test suites
-pass (326 tests in `app/mcp_server/tests` since 2026-12-30, 46 in
+pass (367 tests in `app/mcp_server/tests` since 2026-12-30, 46 in
 `app/shared/tests`). "Not
 verified" means it needs a live deployment to check.
 
@@ -135,13 +135,13 @@ status below is the real one.
 | LOGIN-03 | Inline error on failed authentication | Met in tests. Not checked in a browser |
 | LOGIN-04 | On success, create a code and redirect with `code` and `state` | Met. Since ADR-029 a success also saves the client to disk, the first time someone signs in through it |
 | LOGIN-05 | OAuth parameters survive the form submission | Met by reading the code. The tests cover five of the seven parameters; see [backlog.md](backlog.md#test-gaps) |
-| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. Added after the fact; it was not in the original planning. Tested in-process, and ChatGPT completed the flow against the deployed server on 2026-12-30, see [backlog.md](backlog.md) |
+| LOGIN-06 | `/login` checks the OAuth parameters of its query string the way `/authorize` does: a registered client, a redirect URI registered for that client, a PKCE challenge, and only scopes the client was registered with. Any other request gets a 400 page and no authorization code | Met since 2026-12-30, on GET and POST and before the password is looked at, with the SDK's own `validate_redirect_uri()` and `validate_scope()`. There are two 400 pages since ADR-030: a `client_id` that is not empty and not registered gets the one that says to delete the connector and create it again, and every other refusal the general one. Added after the fact; it was not in the original planning. Tested in-process, and ChatGPT completed the flow against the deployed server on 2026-12-30, see [backlog.md](backlog.md) |
 
 ### WIRE: FastMCP integration (`main.py`)
 
 | ID | Requirement | Status |
 |----|-------------|--------|
-| WIRE-01 | Pass `OAuthProvider` as `auth_server_provider` | Met |
+| WIRE-01 | Pass `OAuthProvider` as `auth_server_provider` | Met. Since ADR-030 the server is a `MailragFastMCP`, a subclass of `FastMCP` |
 | WIRE-02 | Client registration enabled with `valid_scopes=["read"]` | Met |
 | WIRE-03 | The SDK generates both metadata endpoints | Met. Both answered 200 in production on 2026-12-21 |
 | WIRE-04 | The shared secret keeps working for Claude Desktop | Met for the token: checked in production on 2026-12-21 with the test script, which uses curl. A real Claude Desktop has no recorded run since the switch |

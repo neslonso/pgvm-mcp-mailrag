@@ -20,7 +20,6 @@ from mcp.server.auth.settings import (  # noqa: E402
     ClientRegistrationOptions,
     RevocationOptions,
 )
-from mcp.server.fastmcp import FastMCP  # noqa: E402
 from pydantic import AnyHttpUrl  # noqa: E402
 
 from auth import SharedSecretVerifier  # noqa: E402
@@ -29,6 +28,7 @@ from oauth_provider import OAuthProvider  # noqa: E402
 from oauth_store import OAuthStore  # noqa: E402
 from oauth_users import OAuthUsers  # noqa: E402
 from tools import get_recent_emails, get_thread, search_emails  # noqa: E402
+from unknown_client import MailragFastMCP  # noqa: E402
 
 log = logging.getLogger("mcp_server")
 
@@ -48,8 +48,10 @@ provider = OAuthProvider(
     server_url=SERVER_URL,
 )
 
-mcp = FastMCP(
+# The server class adds the page for an unknown client at /authorize (ADR-030)
+mcp = MailragFastMCP(
     "imap-rag",
+    client_store=store,
     host=MCP_HOST,
     port=MCP_PORT,
     auth_server_provider=provider,

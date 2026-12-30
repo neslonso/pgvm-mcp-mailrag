@@ -1,4 +1,4 @@
-"""Browser-based OAuth login form -- GET renders form, POST authenticates."""
+"""Browser-based OAuth login -- the form, its POST and the 400 pages."""
 
 from __future__ import annotations
 
@@ -35,6 +35,10 @@ class _InvalidLoginRequest(Exception):
     """The OAuth parameters of a /login request would not pass /authorize."""
 
 
+class _UnknownClient(_InvalidLoginRequest):
+    """The request names a client ID that the store does not have."""
+
+
 def register_login_routes(
     mcp: FastMCP,
     store: OAuthStore,
@@ -65,12 +69,16 @@ def _validate_oauth_params(
 
     Raises:
         _InvalidLoginRequest: a parameter is missing or does not belong to
-            the client. The message names the parameter, for the log.
+            the client; _UnknownClient when the client ID names no client.
+            The message names the parameter, for the log.
     """
     params = request.query_params
 
-    client = store.get_client(params.get("client_id", ""))
+    client_id = params.get("client_id", "")
+    client = store.get_client(client_id)
     if client is None:
+        if client_id:
+            raise _UnknownClient("client_id")
         raise _InvalidLoginRequest("client_id")
 
     try:
@@ -93,13 +101,34 @@ def _validate_oauth_params(
     return client, str(redirect_uri), scope.split()
 
 
-def _invalid_request_response(request: Request, reason: str) -> HTMLResponse:
+def unknown_client_response() -> HTMLResponse:
+    """Answer 400 with the page for a client ID the server does not know (ADR-030).
+
+    Starting again cannot help the user, because the application would send
+    the same client ID.  The page says to delete the connector and create
+    it again, which makes the application register a new client.  The page
+    is the same for every request: it repeats nothing from it.
+    """
+    template = _jinja_env.get_template("login.html")
+    return HTMLResponse(
+        template.render(unknown_client=True),
+        status_code=400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _invalid_request_response(
+    request: Request,
+    reason: _InvalidLoginRequest,
+) -> HTMLResponse:
     """Answer 400 with a page that repeats nothing from the request."""
     log.warning(
         "Login request rejected method=%s invalid=%s",
         request.method,
         reason,
     )
+    if isinstance(reason, _UnknownClient):
+        return unknown_client_response()
     template = _jinja_env.get_template("login.html")
     return HTMLResponse(template.render(invalid_request=True), status_code=400)
 
@@ -109,7 +138,7 @@ def _handle_get(request: Request, store: OAuthStore) -> HTMLResponse:
     try:
         client, _, scopes = _validate_oauth_params(request, store)
     except _InvalidLoginRequest as exc:
-        return _invalid_request_response(request, str(exc))
+        return _invalid_request_response(request, exc)
 
     error = request.query_params.get("error")
 
@@ -143,7 +172,7 @@ async def _handle_post(
     try:
         client, redirect_uri, scopes = _validate_oauth_params(request, store)
     except _InvalidLoginRequest as exc:
-        return _invalid_request_response(request, str(exc))
+        return _invalid_request_response(request, exc)
 
     form = await request.form()
     username = str(form.get("username", ""))

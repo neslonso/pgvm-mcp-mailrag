@@ -174,6 +174,17 @@ Against the deployed server:
   following the deploy, `/app/state/oauth_clients.json` should exist in
   the `mcp_server` container with mode 600, and the log should have
   `Client kept across restarts client=<id>`.
+- That a ChatGPT window shows the page of ADR-030. The page was checked
+  in-process and against a local server, with a browser's `Accept` header
+  sent by a test client, and a headless Firefox rendered it; nobody has
+  seen it in ChatGPT. Any browser shows it at `/authorize?client_id=x` on
+  a server that has this change, local or deployed. To see it in ChatGPT,
+  watch the first reconnection after the deploy that carries ADR-029,
+  provided that deploy carries this change too: it loses the clients
+  registered before it. The window should show "Connection no longer
+  valid" and the instruction to delete the connector and create it again.
+  If it shows the JSON error, that window does not ask for HTML. The log
+  should have `Authorize request rejected invalid=client_id`.
 
 On real data:
 
@@ -238,7 +249,7 @@ suggestion when the question was raised.
 | Dependencies | Versions are pinned (ADR-028), so nothing updates by itself, security fixes included | Run `./zz-tools/lock-deps --upgrade` from time to time, test and deploy |
 | Dependencies | The base image tag `python:3.12-slim` and the shared package's build backend still float | Pin them if a rebuild ever breaks because of them |
 | Dependencies | Since the deploy of 2026-12-29 `qdrant-client` is 1.21.0, now pinned, against a Qdrant v1.17.1 server. The client warns at start-up that the versions are incompatible, because the minor versions differ by more than one. Every call seen so far answered 200 | Pin the client to the server's minor version in `app/constraints.txt`, or upgrade Qdrant |
-| Dependencies | Test dependencies of `app/mcp_server/tests` (`anyio`, `httpx`) are declared nowhere | Add a dev requirements file |
+| Dependencies | Test dependencies of `app/mcp_server/tests` (`anyio`, `httpx`, and `uvicorn` since ADR-030) are declared nowhere | Add a dev requirements file |
 | Dependencies | `starlette`, `pydantic` and `python-multipart` are used directly but only installed through `mcp` | Declare them |
 | Dependencies | The code calls Qdrant's `query_points`, while the declared floor is `qdrant-client>=1.9`. Whether 1.9 has that method was not checked; the pinned version is 1.21.0, which has it | Check and raise the floor if needed |
 | Dependencies | `imap-tools` has a single maintainer; `mcp` is pinned below 2 | Watch both. Without `imap-tools` the fallback is `imaplib` with hand-written parsing, a large job |
@@ -250,10 +261,11 @@ suggestion when the question was raised.
 
 ## Test gaps
 
-- `app/mcp_server/tools.py` has no tests, and `main.py` only two, on where
-  it keeps the clients file (`test_main.py`). A `test_wiring.py` with four
-  tests was planned (provider wired, registration options, metadata routes,
-  shared secret) and never written.
+- `app/mcp_server/tools.py` has no tests, and `main.py` only three, in
+  `test_main.py`: two on where it keeps the clients file and one on the
+  page of ADR-030. A `test_wiring.py` with four tests was planned
+  (provider wired, registration options, metadata routes, shared secret)
+  and never written.
 - The indexer has no tests: state handling, batching, the main loop.
 - `test_qdrant.py` checks point IDs and method signatures only. No test
   calls a search or an upsert. The metadata search and the merge of ADR-027
@@ -266,7 +278,9 @@ suggestion when the question was raised.
 - OAuth, in general: only the refresh tests (`TestRefreshOverHttp`), the
   registration tests (`TestDynamicRegistrationOverHttp`) and the restart
   tests (`TestClientsSurviveARestart`) go through the SDK's `/register`,
-  `/authorize`, `/token` and `/mcp`. The scope default for clients
+  `/authorize`, `/token` and `/mcp`. Those of the page of ADR-030
+  (`test_unknown_client.py`) use the SDK's `/register` and `/authorize`
+  and no token. The scope default for clients
   registered without scopes is asserted only on refreshed tokens. A 401
   from `/mcp` is checked for an access token replaced by a refresh and
   for one issued before a restart; a 401 from `/token` only for a wrong
@@ -303,6 +317,6 @@ cd app/shared && uv run --no-project --python 3.12 --with . --with pytest \
 | FI-05 | Monitoring and alerting | A Prometheus metrics endpoint on both services, a Grafana dashboard, alerts on indexer failure or prolonged lag. Metrics: indexing lag, search latency, errors |
 | FI-06 | IMAP connection pooling | For `get_thread` under concurrent use |
 | - | Remote Terraform state | Deferred on purpose, see ADR-021 |
-| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out. Since ADR-029 signing in again should be enough. The connector has to be deleted and created again only when the server no longer knows its client: one registered before ADR-029 was deployed, one unused for 365 days, one whose sign-in never reached the clients file (logged as `Client not kept across restarts`), or any after the `mcp_server_state` volume is lost |
+| - | Document re-authentication after a restart | Operators are not told that a restart signs ChatGPT users out. Since ADR-029 signing in again should be enough. The connector has to be deleted and created again only when the server no longer knows its client: one registered before ADR-029 was deployed, one that nobody signed in through before a restart, one unused for 365 days, one whose sign-in never reached the clients file (logged as `Client not kept across restarts`), or any after the `mcp_server_state` volume is lost. Since ADR-030 the server's page says so in the browser when it happens; a document for operators is still missing |
 | - | A way to decline on the login form | The form has no cancel action, so the client never receives `access_denied` |
 | - | Document how operators connect a client | The client entry exists only in [technical-notes.md](technical-notes.md#connecting-clients), and was not tried with Claude Desktop |

@@ -14,10 +14,10 @@ protected-resource metadata. Where to look in the SDK source, under `mcp/`:
 |------|-------|
 | `server/auth/provider.py` | The provider protocol, the token types, `construct_redirect_uri()` |
 | `server/auth/handlers/` | `authorize.py`, `register.py`, `token.py`, `revoke.py`: what the SDK checks itself |
-| `server/auth/routes.py` | Which routes exist, their methods and CORS |
+| `server/auth/routes.py` | Which routes exist, their paths (`AUTHORIZATION_PATH`), methods and CORS |
 | `server/auth/settings.py` | `AuthSettings` and the registration and revocation options |
 | `server/auth/middleware/` | Bearer check and client authentication |
-| `server/fastmcp/server.py` | Constructor checks, `custom_route()`, route assembly |
+| `server/fastmcp/server.py` | Constructor checks, `custom_route()`, route assembly in `streamable_http_app()`, `run()` |
 | `server/fastmcp/utilities/func_metadata.py` | How a tool function is called |
 
 ## MCP SDK: authentication
@@ -25,7 +25,8 @@ protected-resource metadata. Where to look in the SDK source, under `mcp/`:
 ### Who does what
 
 The SDK serves the OAuth endpoints itself once FastMCP receives an
-`auth_server_provider`. The project supplies storage and the login page.
+`auth_server_provider`. The project supplies storage, the login page and,
+since ADR-030, a page in front of one of the SDK's answers.
 
 | The SDK does | The project does |
 |--------------|------------------|
@@ -38,6 +39,7 @@ The SDK serves the OAuth endpoints itself once FastMCP receives an
 | Generates `client_id` (a UUID4) on registration, and a `client_secret` unless the client asked for `token_endpoint_auth_method: none` | Saves the client as received: in memory, and on disk from the first sign-in through it (ADR-029) |
 | Checks that a code or token belongs to the calling client, at `/token` and `/revoke` | Nothing. The provider's `load_authorization_code()` and `load_refresh_token()` ignore their `client` argument, and `revoke_token()` trusts the object it is given |
 | Accepts only `S256` as `code_challenge_method` at `/authorize`, and does not pass the method on | Nothing. There is no method to store or forward |
+| Answers a client ID it does not know at `/authorize` with 400 and a JSON error, without a redirect | Answers that request first, with an HTML page, when a browser sends it (ADR-030) |
 | 401 with `WWW-Authenticate` on unauthenticated requests | Nothing |
 
 The CORS exists for browser-based clients such as MCP Inspector.
@@ -87,7 +89,8 @@ The CORS exists for browser-based clients such as MCP Inspector.
   client whose refresh token is unknown or expired, `/token` answers 400
   `invalid_grant`. After a restart a client that was not saved gets the
   first set and a saved one (ADR-029) gets the second. Read in SDK 1.30.0
-  and seen in-process.
+  and seen in-process. At `/authorize` a browser gets a page in place of
+  that JSON (ADR-030); a program still gets the JSON.
 - **`expires_at` has different types.** `AuthorizationCode.expires_at` is a
   required float; on `AccessToken` and `RefreshToken` it is `int | None`.
 - **`AuthorizationCode` has required fields that are easy to drop:**
@@ -105,9 +108,26 @@ The CORS exists for browser-based clients such as MCP Inspector.
   the Starlette app when it runs (`mcp.run()`, or `mcp.streamable_http_app()`
   called directly), so there is no app to insert routes into beforehand.
 - **Custom routes are added after the SDK's own.** The app is assembled as:
-  the `/mcp` route, the OAuth routes, the protected-resource route, then the
+  the OAuth routes, the `/mcp` route, the protected-resource route, then the
   custom routes. A custom route therefore cannot replace `/authorize` or
   `/token`. A health endpoint added with `custom_route()` must use a new path.
+- **The page of ADR-030 is a middleware added in a subclass,** because a
+  route cannot be. `run()` builds the app by calling
+  `streamable_http_app()` (in `run_streamable_http_async()`, the same in
+  1.26.0 and 1.30.0), so `MailragFastMCP` overrides that public method and
+  the server that `mcp.run()` starts has the page. `FastMCP` has no
+  middleware argument. Starlette's `add_middleware()` puts
+  `UnknownClientPage` in front of the SDK's own middleware. It compares
+  the path with `AUTHORIZATION_PATH` from `mcp.server.auth.routes` and
+  reads `client_id` as the SDK's handler does on a GET: from the query
+  string, the last one if it is repeated. The `Accept` test is a plain,
+  case-sensitive search for `text/html` in the first `Accept` header;
+  q-values are not read. The handler returns its 400
+  instead of raising, so an exception handler could not replace it. The
+  page and the SDK's JSON both carry `Cache-Control: no-store`, so one URL
+  answering in two formats is never served from a cache. When a browser
+  brings a known client, the store is asked for it twice: here and then
+  by the SDK's handler.
 - **`/login` is one route for GET and POST,** dispatching on the method. Two
   `custom_route()` calls on the same path would create two Starlette routes
   and depend on their matching order.
@@ -115,6 +135,9 @@ The CORS exists for browser-based clients such as MCP Inspector.
   `register_login_routes(mcp, store, users)`. This keeps it from importing
   `main.py`. An earlier version took a Starlette app and inserted a `Route`;
   that explains why the tests build an app from `mcp._custom_starlette_routes`.
+  `unknown_client.py` gets the store the same way, as
+  `MailragFastMCP(client_store=...)`, and imports `login.py` for the page,
+  so one module loads the template.
 - **The login POST needs `python-multipart`.** Starlette's `request.form()`
   fails without it. It is installed only as a dependency of `mcp`, like
   `starlette`, `pydantic` and `uvicorn`, which the code also imports directly.
@@ -177,9 +200,11 @@ prefix location covers either form.
 ### Testing the SDK integration
 
 - A test client built from `mcp._custom_starlette_routes` contains only the
-  custom routes. It has none of the SDK's middleware or OAuth endpoints, so
-  tests on it (the `flow_app` fixture) do not exercise `/authorize` or
-  `/token`; `TestFullOAuthFlow` calls the provider and the store directly.
+  custom routes. It has none of the SDK's middleware or OAuth endpoints, nor
+  the middleware of ADR-030, so tests on it (the `flow_app` fixture) do not
+  exercise `/authorize` or `/token`; `TestFullOAuthFlow` calls the provider
+  and the store directly. The page of ADR-030 at `/login` comes from
+  `login.py` itself, so `test_login.py` covers it on such a client.
 - **The whole stack can be driven in-process.** `mcp.streamable_http_app()`
   returns the complete Starlette app: `/mcp`, the OAuth routes, both metadata
   routes and the custom routes. With Starlette's `TestClient` on it, register,
@@ -191,7 +216,9 @@ prefix location covers either form.
   `_serve()`, for the `http_client` and `start_server` fixtures;
   `TestRefreshOverHttp` and, since 2026-12-30,
   `TestDynamicRegistrationOverHttp` and `TestClientsSurviveARestart` use
-  them. With a valid token, `/mcp` answers 200 to an `initialize` request
+  them. Since ADR-030 `_serve()` builds a `MailragFastMCP`, and
+  `test_unknown_client.py` builds the same app for its own `http_client`.
+  With a valid token, `/mcp` answers 200 to an `initialize` request
   that carries `Accept: application/json, text/event-stream`, 406 without
   that header, and 401 to a token that is unknown or was replaced. When
   the planning was written this was an open question, and the
@@ -200,16 +227,25 @@ prefix location covers either form.
   in a test needs `MCP_SERVER_URL` in the environment. Since ADR-029 the
   import also builds the store on `OAUTH_CLIENTS_FILE`, by default a path
   inside the container; `test_main.py` puts a store without a file in its
-  place.
+  place. `test_unknown_client.py` imports `main.py` in a process of its
+  own, with both files under a temporary directory, and asks the app it
+  builds for the page.
+- To the page of ADR-030 a test client is a program. httpx sends
+  `Accept: */*` unless told otherwise, so `/authorize` with an unknown
+  client answers the SDK's JSON in tests, which is what the restart tests
+  expect. A test that wants the page sends a browser's `Accept` header.
+  `TestMailragFastMCP` replaces `uvicorn.Server.serve` to look at the app
+  that `mcp.run()` hands to uvicorn.
 - `test_oauth_flow_invalid_code_verifier` does not test PKCE rejection. The
   provider cannot reject a wrong verifier, since the SDK's `/token` handler
   does that, so the test only checks that the stored challenge is the one
   generated.
 - Async tests use anyio's pytest plugin (`@pytest.mark.anyio()`), not
   pytest-asyncio, and call the synchronous `TestClient` from inside async
-  test methods. `anyio` and `httpx` are not declared anywhere; they arrive
-  with `mcp`. The suite was written against pytest 9.0.2, anyio 4.13.0,
-  starlette 1.0.0 and httpx 0.28.1 (April 2026).
+  test methods. `anyio`, `httpx` and, since ADR-030, `uvicorn`, which a
+  test imports, are not declared anywhere; they arrive with `mcp`. The
+  suite was written against pytest 9.0.2, anyio 4.13.0, starlette 1.0.0
+  and httpx 0.28.1 (April 2026).
 - Local smoke checks used during the work, with the stack up: `curl` the
   metadata documents and `/login` on `localhost:8765`, and
   `ls /app/templates/login.html` inside the image. There is no script for
@@ -238,8 +274,8 @@ prefix location covers either form.
   resend the credentials.
 - **Autoescape must stay on.** The form shows text an outsider controls: the
   client name comes from dynamic registration, which is open to anyone. The
-  scopes are shown only after they passed the check below, and the 400 page
-  shows nothing taken from the request.
+  scopes are shown only after they passed the check below, and neither 400
+  page shows anything taken from the request.
 - **`/login` repeats the checks of `/authorize`** (`LOGIN-06`). It loads the
   client from the store and calls the same SDK methods the `/authorize`
   handler calls, `validate_redirect_uri()` and `validate_scope()`, so the two
@@ -259,18 +295,29 @@ prefix location covers either form.
   - The redirect uses the URI the SDK method returns, not the text from the
     query string. For a request that came from `/authorize` the two are the
     same string.
-  - A login page left open while `mcp_server` restarts gets the 400 page when
-    submitted, if nobody had signed in through that client before: such a
-    client lives in memory only. For a saved client (ADR-029) the form is
-    accepted. Before `LOGIN-06` the form was always accepted and the failure
-    came later, at `/token`.
+  - A login page left open while `mcp_server` restarts gets the 400 page of
+    ADR-030 when submitted, if nobody had signed in through that client
+    before: such a client lives in memory only. For a saved client (ADR-029)
+    the form is accepted. Before `LOGIN-06` the form was always accepted and
+    the failure came later, at `/token`.
+- **Which 400 page `/login` shows.** `_validate_oauth_params()` raises
+  `_UnknownClient`, a subclass of `_InvalidLoginRequest`, when `client_id`
+  is not empty and the store has no such client. The handler then answers
+  with `unknown_client_response()`, the function the middleware of ADR-030
+  calls: "Connection no longer valid", delete the connector and create it
+  again. An absent or empty `client_id` and every other failed check keep
+  the general page, "Sign-in link not valid", which says to start again;
+  for those, starting again can work.
 - **Jinja2 was chosen** because autoescaping comes for free, it needs no
   frontend build, and it was already familiar from the Ansible templates.
   Building the HTML with f-strings was rejected as unescaped and error-prone;
   HTMX, a single-page app and a web framework were rejected as needless for
   one form.
-- **The form is the only user-visible page in the project.** The owner asked
-  to keep it clean and not to over-invest in it.
+- **The template holds every page a user sees:** the form, the general 400
+  page of `/login` and the page of ADR-030, which `/authorize` answers
+  with too. The first two carry the title "Sign In"; the page of ADR-030
+  has its heading as title. Until 2026-12-30 the form was the only page. The owner asked to
+  keep it clean and not to over-invest in it.
 - **Carry every query parameter through the failure redirect.** Rebuilding
   the query from a hand-picked subset loses `resource` or
   `redirect_uri_provided_explicitly`, and the retry then fails at token
@@ -388,6 +435,10 @@ what the owner saw in the browser, then in the Nginx and container logs):
   a new client, and the flow completed. So until ADR-029 every restart of
   `mcp_server` cost each ChatGPT user a new connector, not only a new
   login.
+- Since ADR-030 a browser gets a page in place of that JSON, and the page
+  gives the instruction of the previous point. It has not been seen in a
+  ChatGPT window: that depends on the window asking for HTML, as a browser
+  does. See [backlog.md](backlog.md).
 
 Read in the same logs, which go back to April 2026:
 
@@ -484,7 +535,9 @@ written; it rests on reading the template. The play runs `nginx -t`.
   (they need the exact suffix of each document), and serving the JSON as
   static files (the SDK generates it from the settings).
 - **`/login` has its own location** because it serves HTML and might need its
-  own cache directives. None was ever added.
+  own cache directives. None was ever added. Since ADR-030 `/authorize` can
+  answer with HTML too, through the regex location, which did not change;
+  the server sets `Cache-Control: no-store` on that page itself.
 - **The 300 s read timeout is only on `/mcp`,** for long tool calls. It was
   judged enough for Streamable HTTP; the earlier SSE design would have needed
   about an hour. OAuth requests finish in milliseconds and use the 60 s
@@ -523,7 +576,8 @@ written; it rests on reading the template. The play runs `nginx -t`.
   someone signed in through is read back from the clients file (ADR-029),
   so the connector should not have to be created again; that is what a
   restart cost until then (see [ChatGPT (OAuth)](#chatgpt-oauth)). A client
-  nobody signed in through is lost. Claude Desktop is not affected.
+  nobody signed in through is lost, and a browser that brings it to
+  `/authorize` gets the page of ADR-030. Claude Desktop is not affected.
 - **`mcp_server_state` is the only writable mount of `mcp_server`.** The
   named volume is mounted at `/app/state` and holds one file,
   `oauth_clients.json` (`OAUTH_CLIENTS_FILE`), plus `oauth_clients.json.tmp`

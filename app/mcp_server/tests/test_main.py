@@ -69,3 +69,50 @@ class TestClientsFileSetting:
         _, paths = import_main(None)
 
         assert paths == ["/app/state/oauth_clients.json"]
+
+
+class TestUnknownClientPageWiring:
+    """The app main.py builds has the page of ADR-030, on its own store."""
+
+    def test_unknown_client_gets_the_page_and_a_registered_one_does_not(
+        self,
+        import_main: Callable[[str | None], tuple[ModuleType, list[str | None]]],
+        clients_file: Path,
+    ) -> None:
+        """A browser gets the page for an unknown client only."""
+        from mcp.shared.auth import OAuthClientInformationFull
+        from starlette.testclient import TestClient
+
+        main, _ = import_main(str(clients_file))
+        main.store.save_client(
+            OAuthClientInformationFull(
+                client_id="known-client",
+                client_secret="secret",
+                redirect_uris=["https://client.example.com/callback"],
+                scope="read",
+            ),
+        )
+        params = {
+            "response_type": "code",
+            "redirect_uri": "https://client.example.com/callback",
+            "code_challenge": "challenge",
+        }
+        with TestClient(
+            main.mcp.streamable_http_app(),
+            base_url=main.SERVER_URL,
+            follow_redirects=False,
+        ) as client:
+            unknown = client.get(
+                "/authorize",
+                params={**params, "client_id": "unknown-client"},
+                headers={"accept": "text/html"},
+            )
+            known = client.get(
+                "/authorize",
+                params={**params, "client_id": "known-client"},
+                headers={"accept": "text/html"},
+            )
+
+        assert unknown.status_code == 400
+        assert "Connection no longer valid" in unknown.text
+        assert known.status_code == 302

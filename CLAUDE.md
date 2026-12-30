@@ -43,7 +43,8 @@ that kind is not recorded anywhere.
   that signing in again should be enough after a restart, and is dropped
   after 365 days without a token (ADR-029). When the server does not know
   a client, its user has to delete the connector in ChatGPT and create it
-  again.
+  again; a browser that brings such a client to `/authorize` or `/login`
+  gets a page that says so (ADR-030).
 - **OAuth users:** `oauth_users.json`, an object keyed by username, with
   bcrypt hashes computed over a SHA-256 pre-hash. Generate hashes with
   `zz-tools/hash-password`.
@@ -160,6 +161,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
 │       ├── oauth_store.py              # Codes, tokens in memory; clients also on disk
 │       ├── oauth_users.py              # Username and password check
 │       ├── login.py, templates/login.html
+│       ├── unknown_client.py           # Page for an unknown client at /authorize
 │       └── tests/
 ├── infra/
 │   ├── terraform/                      # Proxmox VM
@@ -190,7 +192,7 @@ needs an `ssh` client. `ANSIBLE_VAULT_PASSWORD_FILE` avoids the vault prompt.
   datetime index on `date`; full-text indexes on `from`, `subject`, `to`.
 - **Infrastructure:** Terraform with `bpg/proxmox`, Ansible, Nginx with
   Let's Encrypt, Debian 12, Docker Compose.
-- **Tests:** pytest. 46 tests in `app/shared/tests`, 326 in
+- **Tests:** pytest. 46 tests in `app/shared/tests`, 367 in
   `app/mcp_server/tests`.
 
 ## Configuration
@@ -251,8 +253,8 @@ rendered only from that template.
 - **Wrappers:** classes that wrap an external client keep it in a private
   attribute. Pydantic models hold data.
 - **Singletons:** `tools.py` creates its clients lazily through `_get_*()`
-  functions. `main.py` creates the OAuth store, users and provider at module
-  level.
+  functions. `main.py` creates the OAuth store, users, provider and the
+  server (`MailragFastMCP`, a `FastMCP` subclass) at module level.
 - **Logging:** `log = logging.getLogger(__name__)` per module; named loggers
   and `basicConfig` only in entry points. `%s` formatting, never f-strings.
   `info` for normal operation, `warning` for recoverable problems, `error`
@@ -316,7 +318,12 @@ login handler checks those parameters again, then the password, saves the
 client to disk the first time someone signs in through it (ADR-029) and
 redirects back with an authorization code; the SDK verifies PKCE at `/token`
 and the provider issues the tokens.
-The SDK serves every endpoint except `/login`.
+The SDK serves every endpoint except `/login`. The project puts a page in
+front of one of its answers: a browser that brings a client ID the server
+does not know to `/authorize` gets a 400 page that says to delete the
+connector and create it again, in place of the SDK's JSON error (ADR-030).
+A program still gets the JSON, and `/login` shows the same page for such a
+client.
 
 ### Deployment
 

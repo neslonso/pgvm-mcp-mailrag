@@ -37,6 +37,7 @@ Status values: **in force**, **in force with changes**, **partly superseded**,
 | ADR-027 | Hybrid search: semantic plus metadata | In force |
 | ADR-028 | Exact dependency versions in one constraints file | In force |
 | ADR-029 | OAuth clients someone signed in through kept on disk | In force |
+| ADR-030 | A page for the browser that brings an unknown client ID | In force |
 
 ---
 
@@ -82,6 +83,8 @@ not a mail-client plugin, not a multi-tenant service.
 - **Today:** `SharedSecretVerifier` still exists and Claude Desktop still uses
   the shared token. It is no longer passed to FastMCP as `token_verifier`;
   `OAuthProvider` calls it first inside `load_access_token()`. See ADR-023.
+  The middleware of ADR-030 is not the kind set aside above: it
+  authenticates nothing and reads no token.
 
 ## ADR-004: Multiple IMAP accounts
 
@@ -456,7 +459,7 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   It is applied lazily, as the TTLs are: when the client is looked up,
   when the file is loaded and before each write. A dropped client behaves
   like an unknown one, so its user has to delete the connector and create
-  it again.
+  it again; the page of ADR-030 says so in the browser.
 - **Client secrets:** the file holds them exactly as the SDK issued them,
   because the SDK compares them in clear. It is written with mode 600,
   through a temporary file and a rename, lives only in the volume and must
@@ -507,6 +510,122 @@ OAuth work, but were never written as ADRs. They were recorded on 2026-12-22.
   saved client, and correcting the clock does not bring them back. That
   ChatGPT recovers with one sign-in after a restart with saved clients
   has not been seen in production, see [backlog.md](backlog.md).
+
+## ADR-030: A browser that brings an unknown client ID gets a page
+
+- **Date:** 2026-12-30
+- **Choice:** A browser that reaches `/authorize` with a client ID the
+  server does not know gets an HTML page in place of the SDK's JSON error.
+  The page says that the server does not recognise the application, that
+  trying again or signing in will not fix it, and to delete the connector
+  in that application and create it again. The status stays 400. `/login`
+  shows the same page for a client ID it does not know. Every other answer
+  of the server is unchanged. The owner asked for the message on
+  2026-12-30, after reading a Spanish rendering of this wording.
+- **Why:** On 2026-12-30, after a restart, the owner's browser showed only
+  the SDK's answer: a JSON object with `invalid_request` and "Client ID
+  ... not found". Nothing told the user what to do, and the obvious
+  attempts, trying again or signing in, cannot work: the application sends
+  the same client ID again, and only a new connector registers a new
+  client. ADR-029 makes the case rarer, not impossible. It still happens
+  to a client dropped after 365 days without a token, to every client when
+  the volume is lost, to a client that registered and that nobody signed
+  in through before a restart, to a client whose sign-in never reached the
+  clients file, and once more to every connector that exists when ADR-029
+  is first deployed. RFC 6749, section 4.1.2.1, says that for a missing or
+  invalid client identifier the server should inform the resource owner
+  and must not redirect to the redirect URI. The SDK chose JSON for that,
+  and its source notes that the specification leaves the format open.
+- **When, at `/authorize`:** only when all four hold: the request is a
+  GET; its path is exactly the SDK's `AUTHORIZATION_PATH`; its `Accept`
+  header contains `text/html`; and `client_id` in the query string is not
+  empty and names no client in the store. Every other request reaches the
+  SDK untouched. A program does not ask for HTML and keeps getting the
+  JSON. A request with no client ID is not a lost connection, so it keeps
+  the SDK's answer too.
+- **When, at `/login`:** on GET and POST, when `client_id` is not empty
+  and names no client in the store. The general 400 page of `/login`
+  (`LOGIN-06`) says to start again, which would bring the same client ID
+  back. A request with no client ID, and every other invalid request,
+  keeps the general page.
+- **The page:** a branch of `templates/login.html` with fixed text,
+  rendered by `unknown_client_response()` in `login.py` with no value from
+  the request, so it is the same for every request. It names ChatGPT only
+  as an example. It is sent with `Cache-Control: no-store`, as the SDK's
+  JSON is. It has no link back to the application, because the redirect
+  URI of an unknown client is not verified. Each time it is shown the
+  server logs a warning, without the client ID.
+- **How:** `UnknownClientPage` in `app/mcp_server/unknown_client.py` is a
+  pure ASGI middleware that answers that one request and passes on the
+  rest. `MailragFastMCP`, a subclass of `FastMCP` in the same module,
+  overrides the public `streamable_http_app()` to add the middleware to
+  the app the SDK builds. `main.py` creates the server from that class,
+  with the store as `client_store`, and still calls
+  `mcp.run(transport="streamable-http")`.
+- **Why a middleware on a subclass:** the SDK offers no hook. Its
+  `/authorize` handler builds the JSON answer itself and returns it, so
+  there is no exception to handle; `FastMCP` takes no middleware; and it
+  adds custom routes after the SDK's own, so a custom `/authorize` would
+  never match. ADR-003 set custom Starlette middleware aside as a way to
+  authenticate, and the OAuth work rejected an ASGI wrapper in front of
+  the SDK as a way to serve the login form. This middleware does neither:
+  it authenticates nothing and reads no token. It is a plain ASGI class,
+  not Starlette's `BaseHTTPMiddleware`, and hands every other request to
+  the SDK with the same `scope`, `receive` and `send`.
+- **What it relies on in the SDK:** that `streamable_http_app()` is public
+  and that `run()` builds the app through it; the constant
+  `AUTHORIZATION_PATH` of `mcp.server.auth.routes`; that the handler reads
+  `client_id` from the query string on a GET, the last one if it is
+  repeated; and that it answers an unknown client with a plain 400
+  whatever else is wrong with the request, so the page replaces a 400.
+  One exception was found: with 1.30.0 a GET to `/authorize` that declares
+  a body of more than 4 MiB gets 413 from the SDK, and the page replaces
+  that too; no browser sends such a request. The server suite passes with
+  `mcp` 1.26.0, the floor of the declared range, and with 1.30.0, the
+  pinned version. If a later 1.x breaks one of these, the import fails
+  and the server does not start, or the page stops appearing and the
+  SDK's JSON comes back, or the page answers a request that the SDK would
+  answer otherwise: one with a repeated `client_id`, or an unknown client
+  that the SDK no longer answers with 400. `tests/test_unknown_client.py`
+  has a test for each of the four.
+- **Discarded:**
+  - A custom route for `/authorize`: it would never match, as above.
+  - Wrapping the endpoint of the SDK's `/authorize` route in the app's
+    route list: built, with the same answers, but it couples to Starlette
+    internals and to how the SDK registers the route.
+  - Calling uvicorn directly instead of `mcp.run()`, with no subclass:
+    built, with the same answers, but it repeats what the SDK does at
+    start and would miss whatever the SDK adds there.
+  - An Nginx `error_page` for 400 at `/authorize`: Nginx sees only the
+    status, so it would replace every 400 there, for programs too, with a
+    text that is false for the other errors. It needs Ansible, does not
+    cover `/login` and does not exist in local development. Not tried.
+  - A text chosen from the host of `redirect_uri`: for an unknown client
+    that URI is unverified, and the page would depend on the request.
+  - The page for every GET, whatever its `Accept` header: programs would
+    lose the JSON.
+  - The page at `/authorize` only, with `/login` keeping its general page
+    for an unknown client: built, but that page says to start again,
+    which cannot work.
+- **Checked:** on 2026-12-30, in-process on the complete app and against
+  a server started with `python main.py`. The same 68 requests were sent
+  with and without the change: `/authorize` valid and invalid and with
+  other methods, `/login`, `/token`, `/register`, `/revoke`, `/mcp` and
+  the metadata. 59 answers were identical in status, headers and body,
+  leaving aside the date and the values that are random in each run. The
+  other 9 are the intended ones: six requests to `/authorize` with a
+  browser's `Accept` header and an unknown client, and three requests to
+  `/login` with an unknown client. A test client sent them all. A second
+  run of 320 requests, and 20,000 random ones, found no other difference
+  than the 413 above. A headless Firefox rendered the page from a local
+  server.
+- **Limits:** the server controls only this page. What the application
+  shows before and after it is the application's. The page has not been
+  seen in a ChatGPT window, and whether that window asks for HTML, as a
+  browser does, is not known; see
+  [backlog.md](backlog.md). The page cannot send the user back to the
+  application. A browser no longer sees what else the SDK found wrong
+  with such a request; a program still does.
 
 ## Choices in the code with no recorded rationale
 

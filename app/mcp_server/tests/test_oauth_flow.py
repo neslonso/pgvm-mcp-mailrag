@@ -37,6 +37,7 @@ from login import register_login_routes
 from oauth_provider import OAuthProvider
 from oauth_store import OAuthStore
 from oauth_users import OAuthUsers
+from unknown_client import MailragFastMCP
 
 SERVER_URL = "https://mcp.example.com"
 REDIRECT_URI = "https://client.example.com/callback"
@@ -78,8 +79,9 @@ def _serve(
     users: OAuthUsers,
 ) -> Iterator[TestClient]:
     """Run the complete app, wired as main.py wires it, and yield a test client."""
-    mcp = FastMCP(
+    mcp = MailragFastMCP(
         "test-http",
+        client_store=store,
         host="0.0.0.0",
         auth_server_provider=provider,
         auth=AuthSettings(
@@ -758,7 +760,7 @@ def _authorize(http_client: TestClient, client_id: str) -> httpx.Response:
 
 
 def _assert_client_not_found(response: httpx.Response, client_id: str) -> None:
-    """The answer /authorize gives for a client_id it does not know."""
+    """The answer /authorize gives a program for a client_id it does not know."""
     assert response.status_code == 400, response.text
     assert response.json()["error"] == "invalid_request"
     description = response.json()["error_description"]

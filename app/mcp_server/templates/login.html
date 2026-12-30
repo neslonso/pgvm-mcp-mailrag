@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Sign In</title>
+    <title>{% if unknown_client %}Connection no longer valid{% else %}Sign In{% endif %}</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -60,7 +60,18 @@
 </head>
 <body>
     <div class="card">
-        {% if invalid_request %}
+        {% if unknown_client %}
+        <h1>Connection no longer valid</h1>
+        <p class="meta">
+            This server does not recognize the application that sent you here.
+            Trying again or signing in will not fix it.
+        </p>
+        <p class="meta">
+            In that application (for example ChatGPT), delete the connector
+            for this server and create it again. You will then be asked to
+            sign in once.
+        </p>
+        {% elif invalid_request %}
         <h1>Sign-in link not valid</h1>
         <p class="meta">
             This sign-in request is not valid or is no longer current.

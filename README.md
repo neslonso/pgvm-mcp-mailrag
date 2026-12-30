@@ -221,7 +221,8 @@ app/
     oauth_provider.py             # OAuth 2.1 provider (ChatGPT support)
     login.py, oauth_store.py      # Login flow + client and token storage
     oauth_users.py                # User credential verification
-    templates/login.html          # OAuth login form (Jinja2)
+    unknown_client.py             # Page for an unknown OAuth client at /authorize
+    templates/login.html          # OAuth login form and error pages (Jinja2)
     tests/
 
 infra/

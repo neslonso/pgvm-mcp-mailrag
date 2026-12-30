@@ -31,13 +31,18 @@ the clients someone signed in through; codes and tokens are in memory only.
 The provider never checks a password. `OAuthUsers` checks a username and
 password against a JSON file and is used only by the login routes. The SDK
 serves `/authorize`, `/token`, `/register`, `/revoke` and the metadata
-endpoints; the project adds only `/login`. `authorize()` redirects the
+endpoints; the project adds only `/login`, and since ADR-030 a middleware
+that answers one request in the SDK's place: a browser that brings an
+unknown client ID to `/authorize` gets a page that says to delete the
+connector and create it again. `authorize()` redirects the
 browser to `/login` with every OAuth parameter in the query string, so the
 server keeps no session. `/login` can also be requested directly, so the
 handler checks those parameters again, against the registered client, before
-it shows the form or looks at a password (`LOGIN-06`). After a successful
-login it tells the store to keep the client across restarts (ADR-029), stores
-an authorization code and redirects to the client.
+it shows the form or looks at a password (`LOGIN-06`). A request that fails
+the check gets a 400 page: the one of ADR-030 if it names a client the store
+does not have, a general one otherwise. After a successful login the handler
+tells the store to keep the client across restarts (ADR-029), stores an
+authorization code and redirects to the client.
 
 The research before the work recommended keeping pending authorizations in a
 server-side dictionary keyed by a session token. Its known cost was that
@@ -153,7 +158,7 @@ scopes. ChatGPT registers without them, and `/authorize` then rejected
 | ID | Decision | In the code |
 |----|----------|-------------|
 | D-01 | A centred card with a shadow on a soft background. No logo, no service name, no branding. The owner removed the identity on purpose; do not add the product name | As written |
-| D-02 | The form shows the requesting client's name and the scopes | As written. Until 2026-12-30 a `client_id` that is not registered was shown as the raw ID; the research had offered a generic label or rejecting the request. Since then the request is rejected with a 400 page that repeats nothing from the URL (`LOGIN-06`). A registered client without a name is shown by its ID |
+| D-02 | The form shows the requesting client's name and the scopes | As written. Until 2026-12-30 a `client_id` that is not registered was shown as the raw ID; the research had offered a generic label or rejecting the request. Since then the request is rejected with a 400 page that repeats nothing from the URL (`LOGIN-06`); since ADR-030 that page says to delete the connector and create it again. A registered client without a name is shown by its ID |
 | D-03 | `/login` handles GET and POST on the FastMCP app | As written, mounted with `mcp.custom_route()` (phase 5, D-02) |
 | D-04 | Post-Redirect-Get on failure: redirect to `/login?error=invalid_credentials` plus the OAuth parameters | As written |
 | D-05 | This avoids the browser's "resubmit form?" prompt on refresh | As written. Checked only through a test client, never in a browser |
@@ -168,13 +173,18 @@ Visual styles not chosen: a bare white page, the same card with the service
 name, a fully branded page. The owner accepted the costs of Post-Redirect-Get
 knowingly: one more round trip, a longer query string, slightly more code.
 
+The ASGI wrapper was rejected here as a place for the login page; this
+folder does not record why. Since ADR-030 the app has an ASGI middleware in
+front of the SDK for another purpose, the page of ADR-030 at `/authorize`.
+`/login` is still a custom route, as D-03 says.
+
 ## Phase 5: wiring
 
 | ID | Decision | In the code |
 |----|----------|-------------|
-| D-01 | Create the store, the users helper and the provider at module level in `main.py` | As written. Since ADR-029 the store is created with the path in `OAUTH_CLIENTS_FILE`, so it reads the clients file when `main.py` is imported |
-| D-02 | Mount `/login` with `mcp.custom_route()`, after creating `mcp` and before `mcp.run()` | As written |
-| D-03 | Pass `auth_server_provider=OAuthProvider(...)` instead of `token_verifier=...` | As written |
+| D-01 | Create the store, the users helper and the provider at module level in `main.py` | As written. Since ADR-029 the store is created with the path in `OAUTH_CLIENTS_FILE`, so it reads the clients file when `main.py` is imported. Since ADR-030 the server is given the same store, as `client_store` |
+| D-02 | Mount `/login` with `mcp.custom_route()`, after creating `mcp` and before `mcp.run()` | As written. Since ADR-030 `mcp` is a `MailragFastMCP`, a subclass of `FastMCP` that adds a middleware to the app; the route is mounted and the server run in the same way |
+| D-03 | Pass `auth_server_provider=OAuthProvider(...)` instead of `token_verifier=...` | As written. Since ADR-030 the arguments go to `MailragFastMCP`, which hands them to `FastMCP` unchanged |
 | D-04 | `ClientRegistrationOptions(valid_scopes=["read"])` | As written, with `enabled=True`, which is required |
 
 Rejected: a factory function for the provider, lazy singletons as in
@@ -200,7 +210,7 @@ only read-only mounts.
 
 | ID | Decision | In the code |
 |----|----------|-------------|
-| D-01 | One regex location for `/authorize`, `/token`, `/register`, `/revoke` | As written |
+| D-01 | One regex location for `/authorize`, `/token`, `/register`, `/revoke` | As written. Since ADR-030 one answer of `/authorize` is an HTML page; the location did not change |
 | D-02 | `/login` has its own location, because it serves HTML and might need its own cache directives | As written. No cache directive was ever added |
 | D-03 | One prefix location `/.well-known/` for both metadata endpoints | As written |
 | D-04 | New locations use the same proxy settings as `/mcp` | As written, without the long read timeout |

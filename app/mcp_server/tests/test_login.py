@@ -168,29 +168,55 @@ class TestLoginRequestValidation:
 
     CREDENTIALS = {"username": "testuser", "password": "testpass"}
 
-    def _assert_rejected(self, login_app, resp):
+    def _assert_rejected(self, login_app, resp, heading="Sign-in link not valid"):
         """A refused request gets the 400 page and creates no code."""
         assert resp.status_code == 400
-        assert "Sign-in link not valid" in resp.text
+        assert heading in resp.text
         assert "<form" not in resp.text
         assert "location" not in resp.headers
         assert login_app["store"]._auth_codes == {}
 
     @pytest.mark.parametrize("method", ["get", "post"])
     def test_unregistered_client_is_refused(self, login_app, method):
-        """A client_id that was never registered gets no form and no code."""
+        """A client_id that was never registered gets no form and no code.
+
+        Its page says to delete the connector and create it again, because
+        starting again would bring the same client ID back.
+        """
         params = _oauth_params(login_app["registered_client"])
         params["client_id"] = "unknown-id-xyz"
         resp = login_app["client"].request(
             method, "/login", params=params, data=self.CREDENTIALS,
         )
-        self._assert_rejected(login_app, resp)
+        self._assert_rejected(login_app, resp, heading="Connection no longer valid")
+        assert "delete the connector" in resp.text
+        assert "Sign-in link not valid" not in resp.text
+        assert resp.headers["cache-control"] == "no-store"
 
     @pytest.mark.parametrize("method", ["get", "post"])
-    def test_refusal_page_repeats_nothing_from_the_request(self, login_app, method):
-        """The 400 page shows no value taken from the query string."""
+    @pytest.mark.parametrize("client_id", ["", None])
+    def test_request_without_client_id_is_refused(self, login_app, method, client_id):
+        """A request that names no client gets the general 400 page."""
         params = _oauth_params(login_app["registered_client"])
-        params["client_id"] = "unknown-id-xyz"
+        if client_id is None:
+            del params["client_id"]
+        else:
+            params["client_id"] = client_id
+        resp = login_app["client"].request(
+            method, "/login", params=params, data=self.CREDENTIALS,
+        )
+        self._assert_rejected(login_app, resp)
+        assert "Connection no longer valid" not in resp.text
+
+    @pytest.mark.parametrize("method", ["get", "post"])
+    @pytest.mark.parametrize("client_id", ["unknown-id-xyz", None])
+    def test_refusal_page_repeats_nothing_from_the_request(
+        self, login_app, method, client_id,
+    ):
+        """Neither 400 page shows a value taken from the query string."""
+        params = _oauth_params(login_app["registered_client"])
+        if client_id is not None:
+            params["client_id"] = client_id
         params["scope"] = "marker-scope"
         params["state"] = "marker-state"
         resp = login_app["client"].request(
